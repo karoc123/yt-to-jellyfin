@@ -70,6 +70,13 @@
   {% else %}
   <button type="button" class="btn btn-primary" onclick="document.getElementById('subscribe-modal').showModal()">Subscribe</button>
   {% endif %}
+  {% if unpinned_count %}
+  <form action="/api/channels/delete-videos" method="POST" onsubmit="return confirm('Delete {{ unpinned_count }} unpinned video{{ 's' if unpinned_count != 1 }} of this channel from the library and disk? Pinned videos and the subscription are kept.');">
+    <input type="hidden" name="channel_id" value="{{ active_channel.id }}">
+    {{ lib_input() }}
+    <button type="submit" class="btn btn-danger">{{ icon('trash') }}Delete all videos</button>
+  </form>
+  {% endif %}
 </div>
 
 <div class="toolbar">

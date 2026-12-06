@@ -16,6 +16,7 @@ from app.downloader.service import YtDlpService, downloader, wrap_progress_hook
 from app.jellyfin import JellyfinLayout, NfoGenerator, jellyfin_layout, nfo_generator
 from app.jellyfin.episodes import assign_episode
 from app.retention.engine import RetentionConfig, RetentionEngine
+from app.retention.reconcile import LibraryReconciler
 from app.worker.models import MAX_VIDEO_ATTEMPTS, Job, utc_now_str
 from app.worker.poller import SubscriptionPoller
 from app.worker.queue import JobQueue
@@ -107,6 +108,9 @@ class BackgroundWorker:
             elif job.type == "poll_channels":
                 poller = SubscriptionPoller(queue=self.queue, database=self.db)
                 await asyncio.to_thread(poller.poll_all_channels)
+            elif job.type == "reconcile":
+                reconciler = LibraryReconciler(database=self.db, layout=self.layout, nfo=self.nfo)
+                await asyncio.to_thread(reconciler.run)
             elif job.type == "retention":
                 max_days = settings_service.get_setting_int(
                     "retention_days", settings.retention_days

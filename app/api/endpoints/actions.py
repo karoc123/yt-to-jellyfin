@@ -192,13 +192,39 @@ async def pin_video(
 async def delete_single_video(
     video_id: str = Form(...),
     lib: str | None = Form(None),
+    return_to: str | None = Form(None),
     db_conn=Depends(get_db),
 ) -> RedirectResponse:
-    """Delete a video and all companion artifacts."""
+    """Delete a video and all companion artifacts.
+
+    Redirects back to its channel in the browser, or to the download page when
+    `return_to` is "/" (the only other allowed target).
+    """
     channel_id = _video_channel(db_conn, video_id)
     result = retention_engine.delete_video(video_id, force=True)
     msg = "video_deleted" if result.success else "video_delete_failed"
+    if return_to == "/":
+        return redirect_to("/", lib, msg=msg)
     return redirect_to("/browser", lib, channel_id=channel_id, msg=msg)
+
+
+@router.post("/channels/delete-videos")
+async def delete_channel_videos(
+    channel_id: str = Form(...),
+    lib: str | None = Form(None),
+    db_conn=Depends(get_db),
+) -> RedirectResponse:
+    """Delete all unpinned videos of a channel; the channel and its subscription stay."""
+    rows = db_conn.execute(
+        "SELECT id FROM videos WHERE channel_id = ? AND status = 'completed' AND is_pinned = 0",
+        (channel_id,),
+    ).fetchall()
+    deleted = sum(
+        1 for row in rows if retention_engine.delete_video(row["id"], force=False).success
+    )
+    return redirect_to(
+        "/browser", lib, channel_id=channel_id, msg="channel_videos_deleted", n=deleted
+    )
 
 
 @router.post("/videos/bulk-delete")
@@ -323,7 +349,8 @@ async def add_subscription(
     channel_input = channel_input.strip()
     name = name.strip()
 
-    target_path = return_to or "/subscriptions"
+    # Fixed allow-list: never redirect to a caller-supplied URL (open redirect)
+    target_path = return_to if return_to in ("/browser", "/subscriptions") else "/subscriptions"
     failed_params: dict[str, Any] = {"msg": "sub_failed"}
     if channel_id_redirect:
         failed_params["channel_id"] = channel_id_redirect

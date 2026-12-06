@@ -224,7 +224,7 @@ def test_b3_poller_respects_retention_count(queue: JobQueue, temp_db: Database) 
 
 def test_b4_scheduler_tick_enqueues_poll_and_retention(queue: JobQueue) -> None:
     """Desired API: `app.worker.scheduler.Scheduler(queue=...)` with a sync `tick()` that
-    enqueues one `poll_channels` and one `retention` job (deduplicated)."""
+    enqueues one `reconcile`, `poll_channels` and `retention` job (deduplicated)."""
     from app.worker.scheduler import Scheduler
 
     scheduler = Scheduler(queue=queue)
@@ -232,7 +232,7 @@ def test_b4_scheduler_tick_enqueues_poll_and_retention(queue: JobQueue) -> None:
     scheduler.tick()
 
     types = sorted(j.type for j in queue.list_jobs(status="pending"))
-    assert types == ["poll_channels", "retention"]
+    assert types == ["poll_channels", "reconcile", "retention"]
 
 
 def test_b4_lifespan_runs_scheduler(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

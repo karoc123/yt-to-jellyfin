@@ -86,6 +86,7 @@ FLASH_MESSAGES = {
     "video_unpinned": ("status", "Video unpinned."),
     "video_deleted": ("status", "Video deleted."),
     "video_delete_failed": ("alert", "Failed to delete video."),
+    "channel_videos_deleted": ("status", "{n} video(s) deleted. Pinned videos were kept."),
     "sub_added": ("status", "Channel subscribed."),
     "sub_added_queued": ("status", "Channel subscribed: {n} video(s) queued for download."),
     "sub_failed": ("alert", "Channel not found. Please check URL, @handle, or ID."),
@@ -146,7 +147,7 @@ router = APIRouter(tags=["views"])
 
 
 # Internal maintenance jobs are not shown in the download queue
-_INTERNAL_JOB_TYPES = ("poll_channels", "retention")
+_INTERNAL_JOB_TYPES = ("reconcile", "poll_channels", "retention")
 
 JOB_STATUS_LABELS = {
     "pending": "Pending",
@@ -158,18 +159,44 @@ JOB_STATUS_LABELS = {
 templates.env.globals["job_status_labels"] = JOB_STATUS_LABELS
 
 
+RECENT_VIDEOS_LIMIT = 12
+
+
 def _queue_context(db_conn: Any, lib: str | None) -> dict[str, Any]:
-    """Recent user-facing jobs (optionally filtered by library) for the queue partial."""
-    query = f"SELECT * FROM jobs WHERE type NOT IN ({', '.join('?' * len(_INTERNAL_JOB_TYPES))})"
+    """Open user-facing jobs and recently downloaded videos (optionally filtered by library).
+
+    Completed jobs are not listed: their result shows up as a video under "Recently
+    downloaded", which reads from the videos table and so outlives job cleanup.
+    """
+    query = f"""
+        SELECT * FROM jobs
+        WHERE type NOT IN ({", ".join("?" * len(_INTERNAL_JOB_TYPES))}) AND status != 'completed'
+    """
     params: list[Any] = list(_INTERNAL_JOB_TYPES)
     if lib and lib != "all":
         query += " AND COALESCE(json_extract(payload, '$.library'), 'default') = ?"
         params.append(lib)
     query += " ORDER BY created_at DESC LIMIT 20"
     jobs = [Job.from_row(r) for r in db_conn.execute(query, params).fetchall()]
+
+    recent_query = """
+        SELECT v.id, v.title, v.duration, v.thumbnail_path, v.is_pinned, v.created_at,
+               v.channel_id, c.name AS channel_name, c.library
+        FROM videos v JOIN channels c ON c.id = v.channel_id
+        WHERE v.status = 'completed'
+    """
+    recent_params: list[Any] = []
+    if lib and lib != "all":
+        recent_query += " AND c.library = ?"
+        recent_params.append(lib)
+    recent_query += " ORDER BY v.created_at DESC LIMIT ?"
+    recent_params.append(RECENT_VIDEOS_LIMIT)
+    recent_videos = [dict(r) for r in db_conn.execute(recent_query, recent_params).fetchall()]
+
     return {
         "current_lib": lib or "all",
         "jobs": jobs,
+        "recent_videos": recent_videos,
         "queue_active": any(job.status in ("pending", "running") for job in jobs),
     }
 
@@ -216,11 +243,19 @@ async def view_browser(
     videos: list[dict] = []
     channels: list[dict] = []
     pagination: dict[str, Any] = {}
+    unpinned_count = 0
     q = q.strip()
 
     if channel_id:
         cursor.execute("SELECT * FROM channels WHERE id = ?", (channel_id,))
         active_channel = cursor.fetchone()
+        unpinned_count = cursor.execute(
+            """
+            SELECT COUNT(*) FROM videos
+            WHERE channel_id = ? AND status = 'completed' AND is_pinned = 0
+            """,
+            (channel_id,),
+        ).fetchone()[0]
 
         where = "WHERE channel_id = ? AND status = 'completed'"
         params: list[Any] = [channel_id]
@@ -285,6 +320,7 @@ async def view_browser(
             "channels": channels,
             "q": q,
             "pagination": pagination,
+            "unpinned_count": unpinned_count,
         },
     )
 

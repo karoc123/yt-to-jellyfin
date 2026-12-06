@@ -1,4 +1,4 @@
-{# Download queue fragment: included by index.html and served by /partials/queue for HTMX #}
+{# Download queue + recently downloaded videos: included by index.html and served by /partials/queue for HTMX #}
 {% from "components/ui.html" import icon, lib_input with context %}
 {% set queue_qs = '?lib=' ~ (current_lib|urlencode) if current_lib and current_lib != 'all' else '' %}
 {% set lib_labels = {} %}
@@ -53,7 +53,8 @@
 </li>
 {% endmacro %}
 
-<section id="queue" class="block"{% if queue_active %} hx-get="/partials/queue{{ queue_qs }}" hx-trigger="every 3s" hx-swap="outerHTML"{% endif %}>
+<div id="queue"{% if queue_active %} hx-get="/partials/queue{{ queue_qs }}" hx-trigger="every 3s" hx-swap="outerHTML"{% endif %}>
+<section class="block">
   <div class="block-head">
     <h2>Queue</h2>
     {% if jobs %}
@@ -64,7 +65,7 @@
     {% if n_run %}{% set _ = summary.append(n_run ~ ' downloading') %}{% endif %}
     {% if n_wait %}{% set _ = summary.append(n_wait ~ ' queued') %}{% endif %}
     {% if n_fail %}{% set _ = summary.append(n_fail ~ ' failed') %}{% endif %}
-    <span class="facts">{{ summary|join(' · ') if summary else jobs|length ~ ' recent' }}</span>
+    <span class="facts">{{ summary|join(' · ') if summary else jobs|length ~ ' cancelled' }}</span>
     {% endif %}
   </div>
 
@@ -75,7 +76,7 @@
     {% for job in active_jobs %}{{ job_row(job) }}{% endfor %}
     {% endif %}
     {% if finished_jobs %}
-    <li class="label jobs-label">Finished</li>
+    <li class="label jobs-label">Needs attention</li>
     {% for job in finished_jobs %}{{ job_row(job) }}{% endfor %}
     {% endif %}
   </ul>
@@ -83,3 +84,35 @@
   <p class="empty">Nothing in the queue. Paste a link above to start a download.</p>
   {% endif %}
 </section>
+
+<section class="block">
+  <div class="block-head">
+    <h2>Recently downloaded</h2>
+    <a href="/browser{{ queue_qs }}" class="btn btn-ghost btn-sm">Open library</a>
+  </div>
+  {% if recent_videos %}
+  <ul class="jobs">
+    {% for v in recent_videos %}
+    <li class="job">
+      <span class="thumb">{{ icon('library') }}{% if v.thumbnail_path %}<img src="/api/media/thumb?video_id={{ v.id }}" alt="" loading="lazy" onerror="this.remove()">{% endif %}</span>
+      <div>
+        <div class="job-title">{{ v.title }}</div>
+        <div class="job-sub">{{ v.channel_name }} · {{ lib_labels.get(v.library or 'default', v.library or 'default') }}{% if v.duration %} · {{ v.duration|duration }}{% endif %}</div>
+      </div>
+      <div class="job-side">
+        <a href="/browser?channel_id={{ v.channel_id|urlencode }}{% if current_lib and current_lib != 'all' %}&lib={{ current_lib|urlencode }}{% endif %}" class="ib" aria-label="Show channel in library" data-tooltip="Show in library">{{ icon('library') }}</a>
+        <form action="/api/videos/delete" method="POST" onsubmit="return confirm('Delete this video from the library and disk?');">
+          <input type="hidden" name="video_id" value="{{ v.id }}">
+          <input type="hidden" name="return_to" value="/">
+          {{ lib_input() }}
+          <button type="submit" class="ib danger" aria-label="Delete video" data-tooltip="Delete">{{ icon('trash') }}</button>
+        </form>
+      </div>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="empty">No downloaded videos yet.</p>
+  {% endif %}
+</section>
+</div>

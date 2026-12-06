@@ -1,4 +1,4 @@
-"""Periodic scheduler: enqueues RSS polling and retention jobs for the background worker."""
+"""Periodic scheduler: enqueues disk reconcile, RSS polling and retention jobs for the worker."""
 
 import asyncio
 import logging
@@ -14,8 +14,9 @@ JOB_RETENTION_DAYS = 30
 
 
 class Scheduler:
-    """Every `interval_seconds`, enqueue one `poll_channels` and one `retention` job
-    and remove old finished jobs."""
+    """Every `interval_seconds`, enqueue one `reconcile`, `poll_channels` and `retention` job
+    and remove old finished jobs. `reconcile` runs first so retention never counts videos
+    whose files are already gone."""
 
     def __init__(
         self,
@@ -30,7 +31,7 @@ class Scheduler:
 
     def tick(self) -> None:
         """Enqueue periodic jobs (at most one pending/running of each type), prune old jobs."""
-        for job_type in ("poll_channels", "retention"):
+        for job_type in ("reconcile", "poll_channels", "retention"):
             self.queue.enqueue(job_type, {}, unique=True)
         self.queue.cleanup_finished(older_than_days=JOB_RETENTION_DAYS)
 
