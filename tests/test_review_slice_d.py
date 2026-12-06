@@ -112,7 +112,7 @@ class FakeYoutubeDL:
     def __init__(self, params: dict[str, Any] | None = None, *args: Any, **kwargs: Any):
         self.params = params or {}
 
-    def __enter__(self) -> "FakeYoutubeDL":
+    def __enter__(self) -> FakeYoutubeDL:
         return self
 
     def __exit__(self, *exc: Any) -> None:

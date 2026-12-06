@@ -31,7 +31,7 @@ class Job:
     next_attempt_at: str | None = None
 
     @classmethod
-    def create(cls, job_type: str, payload: dict[str, Any] | None = None) -> "Job":
+    def create(cls, job_type: str, payload: dict[str, Any] | None = None) -> Job:
         """Instantiate a new pending job."""
         return cls(
             id=f"job_{uuid.uuid4().hex[:12]}",
@@ -47,7 +47,7 @@ class Job:
         return json.dumps(self.payload)
 
     @classmethod
-    def from_row(cls, row: Any) -> "Job":
+    def from_row(cls, row: Any) -> Job:
         """Reconstruct Job instance from a SQLite row."""
         payload_data = {}
         if row["payload"]:

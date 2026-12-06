@@ -1,7 +1,7 @@
 # Stage 1: Build virtual environment using uv
 FROM ghcr.io/astral-sh/uv:latest AS uv
 
-FROM python:3.13-slim-trixie AS builder
+FROM python:3.15-slim-trixie AS builder
 
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy
@@ -21,7 +21,7 @@ RUN uv sync --frozen --no-dev
 
 
 # Stage 2: Runtime environment
-FROM python:3.13-slim-trixie AS runner
+FROM python:3.15-slim-trixie AS runner
 
 # Install ffmpeg, curl (for container healthcheck), and ca-certificates
 RUN apt-get update && \

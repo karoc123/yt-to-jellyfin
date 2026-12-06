@@ -202,11 +202,11 @@ class TubeArchivistMigrator:
         player = doc.get("player") if isinstance(doc.get("player"), dict) else {}
         try:
             duration = int(float(player.get("duration") or doc.get("duration") or 0))
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             duration = 0
         try:
             published_at = self._normalize_date(doc.get("published"))
-        except (TypeError, ValueError, OverflowError, OSError):
+        except TypeError, ValueError, OverflowError, OSError:
             published_at = ""
         title = str(doc.get("title") or "")
         if not (title and channel_id and channel_name and published_at):

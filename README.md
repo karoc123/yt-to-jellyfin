@@ -38,7 +38,7 @@ You run Jellyfin for your family, and you want selected YouTube channels and vid
 * **TubeArchivist Migration Utility:**
   * Built-in CLI command (`migrate-tubearchivist`) to import existing TubeArchivist archives (`/youtube/<channel_id>/<video_id>.mp4`) with metadata preservation and zero-overhead hardlink support.
 * **Lightweight Architecture:**
-  * Pure Python 3.13, FastAPI, SQLite with WAL mode, and `yt-dlp`.
+  * Pure Python 3.15, FastAPI, SQLite with WAL mode, and `yt-dlp`.
   * Background queue with atomic transitions and automatic crash recovery.
   * Background RSS feed poller for periodic channel synchronization.
 
@@ -143,7 +143,7 @@ To download age-restricted or member-only videos, upload or paste a Netscape `co
 
 ## 🛠️ Local Development & Testing
 
-This project uses Python 3.13, `uv`, `ruff`, and `pytest`:
+This project uses Python 3.15, `uv`, `ruff`, and `pytest`:
 
 ```bash
 # Install dependencies

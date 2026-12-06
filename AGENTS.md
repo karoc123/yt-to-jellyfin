@@ -30,7 +30,7 @@ It is built for families and self-hosters who want hassle-free downloads, clean 
 
 ## Technical Stack
 
-* **Language & Runtime:** Python 3.13+ managed with `uv`
+* **Language & Runtime:** Python 3.15+ managed with `uv`
 * **Web Framework:** FastAPI + Uvicorn
 * **Templates & UI:** Jinja2 + HTMX + clean, mobile-first responsive CSS (no heavy Node build-pipeline required for core app)
 * **Downloader Core:** `yt-dlp` + `ffmpeg`
