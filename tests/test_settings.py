@@ -1,50 +1,22 @@
-"""Integration and unit tests for the Settings view and cookies management."""
-
-import os
-from pathlib import Path
+"""Settings page and its endpoints: cookies, libraries, settings forms, connection tests."""
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app.core import config
-from app.db import Database, get_db
-from app.main import app
+from app import jellyfin, settings
+from app.config import config
+from tests.helpers import add_channel, scalar
 
 VALID_COOKIES_TEXT = (
-    "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tLOGIN_INFO\taf6s7d8f\n"
+    "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tLOGIN_INFO\tsynthetic\n"
 )
 
 
-@pytest.fixture
-def test_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
-    """Fixture providing TestClient backed by temporary database and cookie path."""
-    test_db = Database(tmp_path / "settings_test.db")
-    test_db.run_migrations()
-
-    cookies_file = tmp_path / "data" / "cookies.txt"
-    monkeypatch.setattr(config.settings, "cookies_path", cookies_file)
-    monkeypatch.setattr("app.db.database.db", test_db)
-    monkeypatch.setattr("app.db.db", test_db)
-    monkeypatch.setattr("app.main.db", test_db)
-    monkeypatch.setattr("app.api.endpoints.actions.db", test_db)
-    monkeypatch.setattr("app.core.settings_service.settings_service._db", test_db)
-    monkeypatch.setattr("app.worker.queue.db", test_db)
-
-    def override_get_db():
-        with test_db.connection() as conn:
-            yield conn
-
-    app.dependency_overrides[get_db] = override_get_db
-
-    with TestClient(app) as client:
-        yield client
-
-    app.dependency_overrides.clear()
+# --- Cookies --------------------------------------------------------------------------
 
 
-def test_settings_view_no_cookies(test_client: TestClient) -> None:
-    """Settings page renders correctly when no cookies file exists."""
-    response = test_client.get("/settings")
+def test_settings_page_without_cookies(client: TestClient) -> None:
+    response = client.get("/settings")
     assert response.status_code == 200
     assert "Settings" in response.text
     assert "YouTube Authentication (Cookies)" in response.text
@@ -52,216 +24,170 @@ def test_settings_view_no_cookies(test_client: TestClient) -> None:
     assert "Netscape" in response.text
 
 
-def test_settings_view_with_valid_cookies(
-    test_client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Settings page reflects active status when a valid cookies file exists."""
-    cookies_file = tmp_path / "cookies.txt"
-    cookies_file.write_text(VALID_COOKIES_TEXT, encoding="utf-8")
-    monkeypatch.setattr(config.settings, "cookies_path", cookies_file)
+def test_settings_page_with_valid_cookies(client: TestClient) -> None:
+    config.cookies_path.write_text(VALID_COOKIES_TEXT, encoding="utf-8")
 
-    response = test_client.get("/settings")
+    response = client.get("/settings")
+
     assert response.status_code == 200
     assert "Cookies active" in response.text
     assert "Delete saved cookies" in response.text
 
 
-def test_settings_view_with_invalid_cookies(
-    test_client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Settings page reflects invalid status when a corrupted cookies file exists."""
-    cookies_file = tmp_path / "cookies.txt"
-    cookies_file.write_text("not a netscape cookie file", encoding="utf-8")
-    monkeypatch.setattr(config.settings, "cookies_path", cookies_file)
+def test_settings_page_with_invalid_cookies(client: TestClient) -> None:
+    config.cookies_path.write_text("not a netscape cookie file", encoding="utf-8")
 
-    response = test_client.get("/settings")
+    response = client.get("/settings")
+
     assert response.status_code == 200
     assert "Invalid file" in response.text
 
 
-def test_save_cookies_via_file_upload(
-    test_client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Saving cookies via .txt file upload writes the file and sets permissions."""
-    dest = tmp_path / "data" / "cookies.txt"
-    monkeypatch.setattr(config.settings, "cookies_path", dest)
-
-    files = {"file": ("cookies.txt", VALID_COOKIES_TEXT.encode("utf-8"), "text/plain")}
-    response = test_client.post(
+def test_save_cookies_via_file_upload(client: TestClient) -> None:
+    response = client.post(
         "/api/settings/cookies",
-        files=files,
+        files={"file": ("cookies.txt", VALID_COOKIES_TEXT.encode(), "text/plain")},
         data={"library": "kids"},
         follow_redirects=False,
     )
+
     assert response.status_code == 303
     assert response.headers["location"] == "/settings?lib=kids&msg=cookies_saved"
-
-    assert dest.is_file()
-    assert dest.read_text(encoding="utf-8").strip() == VALID_COOKIES_TEXT.strip()
-    # Check permissions (0o600)
-    mode = os.stat(dest).st_mode & 0o777
-    assert mode == 0o600
+    assert config.cookies_path.read_text(encoding="utf-8").strip() == VALID_COOKIES_TEXT.strip()
+    assert config.cookies_path.stat().st_mode & 0o777 == 0o600
 
 
-def test_save_cookies_via_textarea(
-    test_client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Saving cookies via textarea writes the file."""
-    dest = tmp_path / "data" / "cookies.txt"
-    monkeypatch.setattr(config.settings, "cookies_path", dest)
-
-    response = test_client.post(
+def test_save_cookies_via_textarea(client: TestClient) -> None:
+    response = client.post(
         "/api/settings/cookies",
         data={"cookies": VALID_COOKIES_TEXT, "library": "tech"},
         follow_redirects=False,
     )
+
     assert response.status_code == 303
     assert response.headers["location"] == "/settings?lib=tech&msg=cookies_saved"
-
-    assert dest.is_file()
-    assert dest.read_text(encoding="utf-8").strip() == VALID_COOKIES_TEXT.strip()
+    assert config.cookies_path.read_text(encoding="utf-8").strip() == VALID_COOKIES_TEXT.strip()
 
 
-def test_save_cookies_empty_rejected(test_client: TestClient) -> None:
-    """Submitting empty cookie content redirects with cookies_empty alert."""
-    response = test_client.post(
-        "/api/settings/cookies",
-        data={"cookies": "   \n  "},
-        follow_redirects=False,
-    )
-    assert response.status_code == 303
-    assert "msg=cookies_empty" in response.headers["location"]
-
-
-def test_save_cookies_invalid_rejected(test_client: TestClient) -> None:
-    """Submitting non-Netscape content redirects with cookies_invalid alert."""
-    response = test_client.post(
-        "/api/settings/cookies",
-        data={"cookies": "just random invalid text without tabs or hash"},
-        follow_redirects=False,
-    )
-    assert response.status_code == 303
-    assert "msg=cookies_invalid" in response.headers["location"]
-
-
-def test_delete_cookies(
-    test_client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        ("   \n  ", "cookies_empty"),
+        ("just random invalid text without tabs or hash", "cookies_invalid"),
+    ],
+)
+def test_save_cookies_rejects_empty_and_invalid_content(
+    client: TestClient, content: str, message: str
 ) -> None:
-    """Deleting cookies unlinks the file and redirects with flash notice."""
-    dest = tmp_path / "data" / "cookies.txt"
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(VALID_COOKIES_TEXT, encoding="utf-8")
-    monkeypatch.setattr(config.settings, "cookies_path", dest)
-    assert dest.is_file()
-
-    response = test_client.post(
-        "/api/settings/cookies/delete",
-        data={"library": "kids"},
-        follow_redirects=False,
+    response = client.post(
+        "/api/settings/cookies", data={"cookies": content}, follow_redirects=False
     )
+
+    assert response.status_code == 303
+    assert response.headers["location"] == f"/settings?msg={message}"
+    assert not config.cookies_path.exists()
+
+
+def test_delete_cookies(client: TestClient) -> None:
+    config.cookies_path.write_text(VALID_COOKIES_TEXT, encoding="utf-8")
+
+    response = client.post(
+        "/api/settings/cookies/delete", data={"library": "kids"}, follow_redirects=False
+    )
+
     assert response.status_code == 303
     assert response.headers["location"] == "/settings?lib=kids&msg=cookies_deleted"
-    assert not dest.exists()
+    assert not config.cookies_path.exists()
 
 
-def test_settings_flash_messages(test_client: TestClient) -> None:
-    """Flash messages are correctly rendered on the settings page."""
-    res_saved = test_client.get("/settings?msg=cookies_saved")
-    assert "Cookies saved successfully" in res_saved.text
+def test_cookie_test_reports_via_redirect_or_htmx_fragment(client: TestClient) -> None:
+    missing = client.post("/api/settings/cookies/test", follow_redirects=False)
+    assert missing.status_code == 303
+    assert "msg=cookie_test_err" in missing.headers["location"]
 
-    res_deleted = test_client.get("/settings?msg=cookies_deleted")
-    assert "Saved cookies deleted" in res_deleted.text
+    config.cookies_path.write_text(VALID_COOKIES_TEXT, encoding="utf-8")
 
-    res_invalid = test_client.get("/settings?msg=cookies_invalid")
-    assert "Invalid cookie format" in res_invalid.text
+    valid = client.post("/api/settings/cookies/test", follow_redirects=False)
+    assert valid.status_code == 303
+    assert "msg=cookie_test_ok" in valid.headers["location"]
+
+    fragment = client.post("/api/settings/cookies/test", headers={"HX-Request": "true"})
+    assert fragment.status_code == 200
+    assert "badge-status-completed" in fragment.text
+    assert "LOGIN_INFO" in fragment.text
 
 
-def test_libraries_management(test_client: TestClient) -> None:
-    """Libraries can be added, viewed and deleted via settings."""
-    # Add new library
-    res = test_client.post(
+def test_flash_messages_are_rendered(client: TestClient) -> None:
+    assert "Cookies saved successfully" in client.get("/settings?msg=cookies_saved").text
+    assert "Saved cookies deleted" in client.get("/settings?msg=cookies_deleted").text
+    assert "Invalid cookie format" in client.get("/settings?msg=cookies_invalid").text
+
+
+# --- Libraries ------------------------------------------------------------------------
+
+
+def test_library_can_be_added_and_deleted(client: TestClient) -> None:
+    added = client.post(
         "/api/settings/libraries",
-        data={"name": "gaming", "label": "Gaming", "icon": "🎮", "library": "all"},
+        data={"name": "gaming", "label": "Gaming Videos", "library": "all"},
         follow_redirects=False,
     )
-    assert res.status_code == 303
-    assert "msg=library_added" in res.headers["location"]
+    assert added.status_code == 303
+    assert added.headers["location"] == "/settings?msg=library_added"
 
-    # Verify present on page
-    view = test_client.get("/settings")
-    assert "gaming" in view.text
-    assert "Gaming" in view.text
+    page = client.get("/settings")
+    assert "<code>gaming</code>" in page.text
+    assert "Gaming Videos" in page.text
 
-    # Cannot delete default
-    del_default = test_client.post(
-        "/api/settings/libraries/default/delete",
-        data={"library": "all"},
-        follow_redirects=False,
+    deleted = client.post(
+        "/api/settings/libraries/gaming/delete", data={"library": "all"}, follow_redirects=False
     )
-    assert del_default.status_code == 303
-    assert "msg=library_delete_forbidden" in del_default.headers["location"]
+    assert deleted.status_code == 303
+    assert deleted.headers["location"] == "/settings?msg=library_deleted"
+    assert "<code>gaming</code>" not in client.get("/settings").text
 
-    # Delete gaming
-    del_res = test_client.post(
-        "/api/settings/libraries/gaming/delete",
-        data={"library": "all"},
-        follow_redirects=False,
+
+@pytest.mark.parametrize("name", ["default", "kids"])
+def test_default_library_and_libraries_with_channels_cannot_be_deleted(
+    client: TestClient, name: str
+) -> None:
+    add_channel("UCtest", "Test Channel", library="kids")
+
+    response = client.post(
+        f"/api/settings/libraries/{name}/delete", data={"library": "all"}, follow_redirects=False
     )
-    assert del_res.status_code == 303
-    assert "msg=library_deleted" in del_res.headers["location"]
 
-    # Verify gone
-    view2 = test_client.get("/settings")
-    assert "<code>gaming</code>" not in view2.text
+    assert response.status_code == 303
+    assert response.headers["location"] == "/settings?msg=library_delete_forbidden"
+    assert scalar("SELECT COUNT(*) FROM libraries WHERE name = ?", name) == 1
 
 
-def test_cannot_delete_library_with_channels(test_client: TestClient, tmp_path: Path) -> None:
-    """Libraries containing channels cannot be deleted."""
-    test_db = Database(tmp_path / "settings_test.db")
-    with test_db.connection() as conn:
-        conn.execute(
-            """
-            INSERT INTO channels (id, name, url, folder_name, library)
-            VALUES ('UCtest', 'Test Channel', 'https://youtube.com/test', 'Test Channel', 'kids')
-            """
-        )
-
-    res = test_client.post(
-        "/api/settings/libraries/kids/delete",
-        data={"library": "all"},
-        follow_redirects=False,
-    )
-    assert res.status_code == 303
-    assert "msg=library_delete_forbidden" in res.headers["location"]
+# --- Settings forms -------------------------------------------------------------------
 
 
-def test_retention_settings_and_run(test_client: TestClient) -> None:
-    """Global retention settings can be saved and cleanup triggered."""
-    res = test_client.post(
+def test_retention_settings_and_manual_run(client: TestClient) -> None:
+    saved = client.post(
         "/api/settings/retention",
         data={"retention_days": "60", "retention_count": "25", "library": "all"},
         follow_redirects=False,
     )
-    assert res.status_code == 303
-    assert "msg=retention_saved" in res.headers["location"]
+    assert saved.status_code == 303
+    assert saved.headers["location"] == "/settings?msg=retention_saved"
 
-    view = test_client.get("/settings")
-    assert 'value="60"' in view.text
-    assert 'value="25"' in view.text
+    page = client.get("/settings")
+    assert 'value="60"' in page.text
+    assert 'value="25"' in page.text
 
-    # Trigger retention run
-    run_res = test_client.post(
-        "/api/settings/retention/run",
-        data={"library": "all"},
-        follow_redirects=False,
+    run = client.post(
+        "/api/settings/retention/run", data={"library": "all"}, follow_redirects=False
     )
-    assert run_res.status_code == 303
-    assert "msg=retention_triggered" in run_res.headers["location"]
+    assert run.status_code == 303
+    assert run.headers["location"] == "/settings?msg=retention_triggered"
+    assert scalar("SELECT COUNT(*) FROM jobs WHERE type = 'retention'") == 1
 
 
-def test_download_and_format_settings(test_client: TestClient) -> None:
-    """Download preferences (height, sort, subtitles, rate limit) can be configured."""
-    res = test_client.post(
+def test_download_settings(client: TestClient) -> None:
+    response = client.post(
         "/api/settings/download",
         data={
             "default_max_height": "1080",
@@ -272,113 +198,79 @@ def test_download_and_format_settings(test_client: TestClient) -> None:
         },
         follow_redirects=False,
     )
-    assert res.status_code == 303
-    assert "msg=download_settings_saved" in res.headers["location"]
+    assert response.status_code == 303
+    assert response.headers["location"] == "/settings?msg=download_settings_saved"
 
-    view = test_client.get("/settings")
-    assert "res:1080,fps" in view.text
-    assert "de,en,fr" in view.text
-    assert "5242880" in view.text
+    page = client.get("/settings")
+    assert 'value="1080" selected' in page.text
+    assert "res:1080,fps" in page.text
+    assert "de,en,fr" in page.text
+    assert "5242880" in page.text
 
 
-def test_filter_and_sponsorblock_settings(test_client: TestClient) -> None:
-    """Filter and SponsorBlock preferences can be configured."""
-    res = test_client.post(
+def test_filter_and_sponsorblock_settings(client: TestClient) -> None:
+    """Checkboxes left out of the form (unchecked) are stored as off."""
+    response = client.post(
         "/api/settings/filters",
         data={
             "ignore_shorts": "1",
-            "ignore_live": "1",
             "sponsorblock_enabled": "1",
             "sponsorblock_categories": "sponsor,intro,outro",
             "library": "all",
         },
         follow_redirects=False,
     )
-    assert res.status_code == 303
-    assert "msg=filter_settings_saved" in res.headers["location"]
+    assert response.status_code == 303
+    assert response.headers["location"] == "/settings?msg=filter_settings_saved"
 
-    view = test_client.get("/settings")
-    assert "sponsor,intro,outro" in view.text
+    assert "sponsor,intro,outro" in client.get("/settings").text
+    assert settings.get_bool("ignore_shorts") is True
+    assert settings.get_bool("ignore_live") is False
 
 
-def test_schedule_and_poller_trigger(test_client: TestClient) -> None:
-    """Poll schedule can be updated and sync manually triggered."""
-    res = test_client.post(
+def test_schedule_setting_and_manual_poll(client: TestClient) -> None:
+    saved = client.post(
         "/api/settings/schedule",
         data={"rss_poll_interval": "1800", "library": "all"},
         follow_redirects=False,
     )
-    assert res.status_code == 303
-    assert "msg=schedule_saved" in res.headers["location"]
+    assert saved.status_code == 303
+    assert saved.headers["location"] == "/settings?msg=schedule_saved"
+    assert 'value="1800" selected' in client.get("/settings").text
 
-    view = test_client.get("/settings")
-    assert 'value="1800" selected' in view.text
-
-    # Trigger poller
-    poll_res = test_client.post(
-        "/api/settings/poller/run",
-        data={"library": "all"},
-        follow_redirects=False,
-    )
-    assert poll_res.status_code == 303
-    assert "msg=poller_triggered" in poll_res.headers["location"]
-
-
-def test_cookie_test_action(
-    test_client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Testing cookies reports status via redirect or HTMX fragment."""
-    # When no cookies exist
-    res_no = test_client.post("/api/settings/cookies/test", follow_redirects=False)
-    assert res_no.status_code == 303
-    assert "msg=cookie_test_err" in res_no.headers["location"]
-
-    # When valid cookies exist
-    cookies_file = tmp_path / "data" / "cookies.txt"
-    cookies_file.parent.mkdir(parents=True, exist_ok=True)
-    cookies_file.write_text(VALID_COOKIES_TEXT, encoding="utf-8")
-    monkeypatch.setattr(config.settings, "cookies_path", cookies_file)
-
-    res_valid = test_client.post("/api/settings/cookies/test", follow_redirects=False)
-    assert res_valid.status_code == 303
-    assert "msg=cookie_test_ok" in res_valid.headers["location"]
-
-    # Via HTMX header
-    res_htmx = test_client.post(
-        "/api/settings/cookies/test",
-        headers={"HX-Request": "true"},
-    )
-    assert res_htmx.status_code == 200
-    assert "badge-status-completed" in res_htmx.text
+    run = client.post("/api/settings/poller/run", data={"library": "all"}, follow_redirects=False)
+    assert run.status_code == 303
+    assert run.headers["location"] == "/settings?msg=poller_triggered"
+    assert scalar("SELECT COUNT(*) FROM jobs WHERE type = 'poll_channels'") == 1
 
 
 def test_jellyfin_settings_and_connection_test(
-    test_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Jellyfin connection settings can be saved and tested."""
-    res = test_client.post(
+    saved = client.post(
         "/api/settings/jellyfin",
         data={
-            "jellyfin_url": "http://jellyfin:8096",
-            "jellyfin_api_key": "secret123",
+            "jellyfin_url": "http://jellyfin.invalid:8096",
+            "jellyfin_api_key": "synthetic-key",
             "library": "all",
         },
         follow_redirects=False,
     )
-    assert res.status_code == 303
-    assert "msg=jellyfin_saved" in res.headers["location"]
+    assert saved.status_code == 303
+    assert saved.headers["location"] == "/settings?msg=jellyfin_saved"
 
-    # Mock test connection
-    async def mock_test_jf(url: str, key: str) -> tuple[bool, str]:
+    tested: list[tuple[str, str]] = []
+
+    async def fake_test_connection(url: str, key: str) -> tuple[bool, str]:
+        tested.append((url, key))
         return True, "Connection successful! Server: MyJellyfin (v10.8.10)"
 
-    monkeypatch.setattr("app.api.endpoints.actions.test_jellyfin_connection", mock_test_jf)
+    monkeypatch.setattr(jellyfin, "test_connection", fake_test_connection)
 
-    res_test = test_client.post(
-        "/api/settings/jellyfin/test",
-        headers={"HX-Request": "true"},
-        data={"jellyfin_url": "http://jellyfin:8096", "jellyfin_api_key": "secret123"},
-    )
-    assert res_test.status_code == 200
-    assert "MyJellyfin" in res_test.text
-    assert "badge-status-completed" in res_test.text
+    # Empty form fields fall back to the saved settings
+    response = client.post("/api/settings/jellyfin/test", headers={"HX-Request": "true"})
+
+    assert response.status_code == 200
+    assert "MyJellyfin" in response.text
+    assert "badge-status-completed" in response.text
+    assert tested == [("http://jellyfin.invalid:8096", "synthetic-key")]

@@ -24,7 +24,7 @@ In TubeArchivist:
 
 ## 2. CLI Options
 
-Run `migrate-tubearchivist --help` or `python -m app.migration.tubearchivist --help`:
+Run `migrate-tubearchivist --help` or `python -m app.tubearchivist --help`:
 
 | Argument | Flag | Default | Description |
 |---|---|---|---|

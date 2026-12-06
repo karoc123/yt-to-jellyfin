@@ -20,7 +20,7 @@ dependencies = [
 ]
 
 [project.scripts]
-migrate-tubearchivist = "app.migration.tubearchivist:main"
+migrate-tubearchivist = "app.tubearchivist:main"
 
 [dependency-groups]
 dev = [
@@ -42,6 +42,4 @@ line-length = 100
 select = ["E", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.extend-per-file-ignores]
-"app/main.py" = ["B008"]
-"app/api/*" = ["B008"]
-"app/api/endpoints/*" = ["B008"]
+"app/*" = ["B008"]

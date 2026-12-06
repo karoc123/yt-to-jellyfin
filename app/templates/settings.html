@@ -140,9 +140,9 @@
       <form action="/api/settings/filters" method="POST">
         <input type="hidden" name="library" value="{{ lib_value }}">
         <div class="rows">
-          <label class="row toggle"><span class="row-label">Skip Shorts</span><input type="checkbox" class="switch" name="ignore_shorts" value="1" {% if ignore_shorts %}checked{% endif %}></label>
-          <label class="row toggle"><span class="row-label">Skip livestreams</span><input type="checkbox" class="switch" name="ignore_live" value="1" {% if ignore_live %}checked{% endif %}></label>
-          <label class="row toggle"><span><span class="row-label">Remove sponsor segments</span><span class="row-help">Uses SponsorBlock data for subscription downloads.</span></span><input type="checkbox" class="switch" name="sponsorblock_enabled" value="1" {% if sponsorblock_enabled %}checked{% endif %}></label>
+          <label class="row toggle"><span class="row-label">Skip Shorts</span><input type="checkbox" class="switch" name="ignore_shorts" value="1" {% if ignore_shorts == '1' %}checked{% endif %}></label>
+          <label class="row toggle"><span class="row-label">Skip livestreams</span><input type="checkbox" class="switch" name="ignore_live" value="1" {% if ignore_live == '1' %}checked{% endif %}></label>
+          <label class="row toggle"><span><span class="row-label">Remove sponsor segments</span><span class="row-help">Uses SponsorBlock data for subscription downloads.</span></span><input type="checkbox" class="switch" name="sponsorblock_enabled" value="1" {% if sponsorblock_enabled == '1' %}checked{% endif %}></label>
           <div class="row"><label for="sb-categories"><span class="row-label">SponsorBlock categories</span><span class="row-help">Comma-separated.</span></label>
             <input id="sb-categories" type="text" name="sponsorblock_categories" value="{{ sponsorblock_categories }}" class="field mono" placeholder="sponsor,intro,outro,selfpromo,preview"></div>
         </div>
@@ -158,12 +158,12 @@
         <div class="rows">
           <div class="row"><label class="row-label" for="poll-interval">Check for new videos</label>
             <select id="poll-interval" name="rss_poll_interval" class="field">
-              <option value="900" {% if rss_poll_interval == 900 %}selected{% endif %}>Every 15 minutes</option>
-              <option value="1800" {% if rss_poll_interval == 1800 %}selected{% endif %}>Every 30 minutes</option>
-              <option value="3600" {% if rss_poll_interval == 3600 %}selected{% endif %}>Every hour</option>
-              <option value="7200" {% if rss_poll_interval == 7200 %}selected{% endif %}>Every 2 hours</option>
-              <option value="14400" {% if rss_poll_interval == 14400 %}selected{% endif %}>Every 4 hours</option>
-              <option value="86400" {% if rss_poll_interval == 86400 %}selected{% endif %}>Once a day</option>
+              <option value="900" {% if rss_poll_interval == '900' %}selected{% endif %}>Every 15 minutes</option>
+              <option value="1800" {% if rss_poll_interval == '1800' %}selected{% endif %}>Every 30 minutes</option>
+              <option value="3600" {% if rss_poll_interval == '3600' %}selected{% endif %}>Every hour</option>
+              <option value="7200" {% if rss_poll_interval == '7200' %}selected{% endif %}>Every 2 hours</option>
+              <option value="14400" {% if rss_poll_interval == '14400' %}selected{% endif %}>Every 4 hours</option>
+              <option value="86400" {% if rss_poll_interval == '86400' %}selected{% endif %}>Once a day</option>
             </select>
           </div>
         </div>

@@ -1,576 +1,658 @@
-"""Tests for SQLite queue, background worker, crash recovery, and RSS poller."""
+"""Worker: download pipeline, playlists, failure backoff, periodic jobs and the lifespan."""
 
 import asyncio
+import copy
+import io
+import json
+import re
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from typing import Any
+from xml.etree import ElementTree as ET
 
-import httpx
 import pytest
+import yt_dlp
+from fastapi.testclient import TestClient
 
-from app.db.database import Database
-from app.downloader.exceptions import VideoUpcomingError
-from app.downloader.options import DownloadResult, VideoMetadata
-from app.jellyfin.layout import JellyfinLayout
-from app.jellyfin.nfo import NfoGenerator
-from app.worker.poller import RssFeedParser, SubscriptionPoller
-from app.worker.queue import JobQueue
-from app.worker.worker import BackgroundWorker
+from app import downloader, jobs, poller, worker
+from app.config import config
+from app.db import connect, utc_str
+from app.downloader import (
+    DownloadOptions,
+    DownloadResult,
+    VideoMetadata,
+    VideoUnavailableError,
+    VideoUpcomingError,
+)
+from app.main import app
 
-
-@pytest.fixture
-def temp_db(tmp_path: Path) -> Database:
-    db_file = tmp_path / "worker_test.db"
-    db = Database(db_path=db_file)
-    db.run_migrations()
-    return db
-
-
-@pytest.fixture
-def queue(temp_db: Database) -> JobQueue:
-    return JobQueue(database=temp_db)
+CHANNEL_ID = "UCworkertest000000000001"
+CHANNEL_NAME = "Worker Channel"
+FAKE_JPEG = b"\xff\xd8\xff\xe0synthetic-jpeg\xff\xd9"
 
 
-def test_queue_enqueue_claim_and_completion(queue: JobQueue) -> None:
-    """Test enqueue, atomic claim, progress update, and completion."""
-    # Enqueue a job
-    job = queue.enqueue("download_video", {"video_id": "vid123", "title": "Test 1"})
-    assert job is not None
-    assert job.status == "pending"
-    assert job.progress == 0
-
-    # Claim job
-    claimed = queue.claim_next_job()
-    assert claimed is not None
-    assert claimed.id == job.id
-    assert claimed.status == "running"
-    assert claimed.started_at is not None
-
-    # No more pending jobs
-    assert queue.claim_next_job() is None
-
-    # Update progress
-    queue.update_progress(claimed.id, 45)
-    updated = queue.get_job(claimed.id)
-    assert updated is not None
-    assert updated.progress == 45
-
-    # Complete job
-    queue.mark_completed(claimed.id)
-    completed = queue.get_job(claimed.id)
-    assert completed is not None
-    assert completed.status == "completed"
-    assert completed.progress == 100
-    assert completed.completed_at is not None
+def _process_next_job() -> bool:
+    return asyncio.run(worker.process_next_job())
 
 
-def test_queue_deduplication(queue: JobQueue) -> None:
-    """Test deduplicate_key prevents duplicate pending/running jobs."""
-    job1 = queue.enqueue(
-        "download_video",
-        {"video_id": "vid_dup", "title": "Duplicate Video"},
-        deduplicate_key="video_id",
-    )
-    assert job1 is not None
-
-    # Second enqueue with same video_id while job1 is pending should return None
-    job2 = queue.enqueue(
-        "download_video",
-        {"video_id": "vid_dup", "title": "Duplicate Video Again"},
-        deduplicate_key="video_id",
-    )
-    assert job2 is None
-
-    # Claim job1 (now 'running')
-    claimed = queue.claim_next_job()
-    assert claimed is not None
-    assert claimed.status == "running"
-
-    # Enqueue while running should still be rejected
-    job3 = queue.enqueue(
-        "download_video",
-        {"video_id": "vid_dup"},
-        deduplicate_key="video_id",
-    )
-    assert job3 is None
-
-    # Once completed, a new job for the same video_id can be queued
-    queue.mark_completed(claimed.id)
-    job4 = queue.enqueue(
-        "download_video",
-        {"video_id": "vid_dup"},
-        deduplicate_key="video_id",
-    )
-    assert job4 is not None
+def _jobs(status: str) -> list[jobs.Job]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM jobs WHERE status = ? ORDER BY created_at, id", (status,)
+        ).fetchall()
+    return [jobs.Job.from_row(row) for row in rows]
 
 
-def test_queue_update_payload(queue: JobQueue) -> None:
-    """Test updating existing job payload fields in-place."""
-    job = queue.enqueue("download_video", {"video_id": "vid_orig", "url": "http://example.com"})
-    assert job is not None
-
-    queue.update_payload(
-        job.id, {"title": "Updated Title", "thumbnail": "http://example.com/thumb.jpg"}
-    )
-    updated = queue.get_job(job.id)
-    assert updated is not None
-    assert updated.payload["video_id"] == "vid_orig"
-    assert updated.payload["url"] == "http://example.com"
-    assert updated.payload["title"] == "Updated Title"
-    assert updated.payload["thumbnail"] == "http://example.com/thumb.jpg"
-
-
-def test_queue_crash_recovery(queue: JobQueue, temp_db: Database) -> None:
-    """Test recovering crashed 'running' jobs back to 'pending'."""
-    job = queue.enqueue("download_video", {"video_id": "vid_crash"})
-    assert job is not None
-
-    claimed = queue.claim_next_job()
-    assert claimed is not None
-    assert claimed.status == "running"
-
-    # Simulate worker crash and recovery
-    recovered_count = queue.recover_crashed_jobs()
-    assert recovered_count == 1
-
-    recovered_job = queue.get_job(claimed.id)
-    assert recovered_job is not None
-    assert recovered_job.status == "pending"
-    assert "Recovered" in (recovered_job.error_message or "")
-
-
-def test_rss_feed_parser() -> None:
-    """Test parsing YouTube Atom/RSS feed with normal videos, shorts, and live streams."""
-    sample_xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015"
-          xmlns:media="http://search.yahoo.com/mrss/"
-          xmlns="http://www.w3.org/2005/Atom">
-     <title>Sample Channel</title>
-     <entry>
-      <id>yt:video:vid_standard</id>
-      <yt:videoId>vid_standard</yt:videoId>
-      <yt:channelId>UC123456</yt:channelId>
-      <title>Normal In-Depth Document</title>
-      <link rel="alternate" href="https://www.youtube.com/watch?v=vid_standard"/>
-      <author><name>Sample Channel</name></author>
-      <published>2026-11-01T10:00:00+00:00</published>
-      <media:group>
-       <media:description>In-depth documentary description.</media:description>
-       <media:thumbnail url="https://i.ytimg.com/vi/vid_standard/hqdefault.jpg"/>
-      </media:group>
-     </entry>
-     <entry>
-      <id>yt:video:vid_short</id>
-      <yt:videoId>vid_short</yt:videoId>
-      <yt:channelId>UC123456</yt:channelId>
-      <title>Quick Tip #shorts</title>
-      <link rel="alternate" href="https://www.youtube.com/shorts/vid_short"/>
-      <published>2026-11-02T10:00:00+00:00</published>
-     </entry>
-     <entry>
-      <id>yt:video:vid_live</id>
-      <yt:videoId>vid_live</yt:videoId>
-      <yt:channelId>UC123456</yt:channelId>
-      <title>Live Stream Q&amp;A</title>
-      <link rel="alternate" href="https://www.youtube.com/watch?v=vid_live"/>
-      <published>2026-11-03T10:00:00+00:00</published>
-     </entry>
-    </feed>
-    """
-
-    entries = RssFeedParser.parse_feed(sample_xml)
-    assert len(entries) == 3
-
-    assert entries[0].video_id == "vid_standard"
-    assert entries[0].is_short is False
-    assert entries[0].is_live is False
-    assert entries[0].author == "Sample Channel"
-    assert entries[0].thumbnail_url == "https://i.ytimg.com/vi/vid_standard/hqdefault.jpg"
-
-    assert entries[1].video_id == "vid_short"
-    assert entries[1].is_short is True
-
-    assert entries[2].video_id == "vid_live"
-    assert entries[2].is_live is True
-
-
-def test_subscription_poller(queue: JobQueue, temp_db: Database) -> None:
-    """Test polling channel subscriptions and enqueuing download jobs (#8)."""
-    # Insert subscribed channel
-    with temp_db.connection() as conn:
+def _insert_channel(**overrides: Any) -> None:
+    channel = {
+        "id": CHANNEL_ID,
+        "name": CHANNEL_NAME,
+        "url": "https://youtube.com/@worker",
+        "folder_name": CHANNEL_NAME,
+        "library": "default",
+    } | overrides
+    with connect() as conn:
         conn.execute(
             """
             INSERT INTO channels (id, name, url, folder_name, library, auto_download)
-            VALUES (?, ?, ?, ?, ?, 1)
+            VALUES (:id, :name, :url, :folder_name, :library, 1)
             """,
-            ("UCtest", "Test Channel", "https://youtube.com/@test", "Test Channel", "kids"),
+            channel,
         )
 
-    sample_rss = """<?xml version="1.0" encoding="UTF-8"?>
-    <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015"
-          xmlns:media="http://search.yahoo.com/mrss/"
-          xmlns="http://www.w3.org/2005/Atom">
+
+def _insert_video(video_id: str, published: datetime) -> None:
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO videos (id, channel_id, title, published_at) VALUES (?, ?, ?, ?)",
+            (video_id, CHANNEL_ID, f"Synthetic {video_id}", utc_str(published)),
+        )
+
+
+def _serve_feed(monkeypatch: pytest.MonkeyPatch, video_id: str) -> None:
+    """Let the channel feed contain one video published two hours ago."""
+    published = utc_str(datetime.now(UTC) - timedelta(hours=2))
+    xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">
      <entry>
-      <yt:videoId>ep1</yt:videoId>
-      <yt:channelId>UCtest</yt:channelId>
-      <title>Episode 1</title>
-      <link rel="alternate" href="https://www.youtube.com/watch?v=ep1"/>
-      <published>2026-11-05T12:00:00Z</published>
+      <yt:videoId>{video_id}</yt:videoId>
+      <title>Synthetic {video_id}</title>
+      <link rel="alternate" href="https://www.youtube.com/watch?v={video_id}"/>
+      <published>{published}</published>
      </entry>
-     <entry>
-      <yt:videoId>ep_short</yt:videoId>
-      <yt:channelId>UCtest</yt:channelId>
-      <title>Short Clip #shorts</title>
-      <link rel="alternate" href="https://www.youtube.com/shorts/ep_short"/>
-      <published>2026-11-06T12:00:00Z</published>
-     </entry>
-    </feed>
+    </feed>"""
+    monkeypatch.setattr(poller, "fetch_feed", lambda url: xml)
+
+
+# --- Download pipeline with a stubbed downloader module -------------------------------
+
+
+class StubDownloader:
+    """Replaces `downloader.extract_info/download/fetch_channel_artwork`.
+
+    `download` writes a dummy file where the worker asks for it. `extract_error`, when
+    set, is raised by `extract_info`.
     """
 
-    def mock_handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, text=sample_rss)
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, meta: VideoMetadata | None = None) -> None:
+        self.meta = meta
+        self.extract_error: Exception | None = None
+        self.download_options: list[DownloadOptions] = []
+        monkeypatch.setattr(downloader, "extract_info", self.extract_info)
+        monkeypatch.setattr(downloader, "download", self.download)
+        monkeypatch.setattr(downloader, "fetch_channel_artwork", lambda url, target_dir: "")
 
-    client = httpx.Client(transport=httpx.MockTransport(mock_handler))
-    poller = SubscriptionPoller(
-        queue=queue,
-        database=temp_db,
-        client=client,
-        ignore_shorts=True,
+    def extract_info(self, url: str, options: DownloadOptions | None = None) -> VideoMetadata:
+        if self.extract_error:
+            raise self.extract_error
+        assert self.meta is not None
+        return self.meta
+
+    def download(
+        self,
+        meta: VideoMetadata,
+        options: DownloadOptions,
+        output_dir: Path,
+        stem: str,
+        on_progress: Any = None,
+    ) -> DownloadResult:
+        self.download_options.append(options)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        video_path = output_dir / f"{stem}.mp4"
+        video_path.write_bytes(b"dummy mp4")
+        return DownloadResult(video_path, None, video_path.stat().st_size)
+
+
+def _tech_meta() -> VideoMetadata:
+    return VideoMetadata(
+        id="vid_worker_1",
+        title="Worker Video Test",
+        channel="Tech Channel",
+        channel_id="UCtech",
+        channel_url="https://youtube.com/@tech",
+        upload_date="2026-11-08",
+        duration=300,
+        description="Detailed tech overview",
     )
 
-    enqueued = poller.poll_channel("UCtest")
-    assert enqueued == ["ep1"]
 
-    # Verify job in queue
-    job = queue.claim_next_job()
-    assert job is not None
-    assert job.payload["video_id"] == "ep1"
-    assert job.payload["title"] == "Episode 1"
-    assert "thumbnail" in job.payload
-    assert job.payload["library"] == "kids"
-
-    # Second poll should not duplicate job
-    second_enqueued = poller.poll_channel("UCtest")
-    assert second_enqueued == []
-
-
-@pytest.mark.parametrize("upcoming", [False, True])
-def test_background_worker_execution(
-    queue: JobQueue,
-    temp_db: Database,
-    tmp_path: Path,
+def test_download_job_writes_jellyfin_layout_and_records_video(
     monkeypatch: pytest.MonkeyPatch,
-    upcoming: bool,
 ) -> None:
-    """Test BackgroundWorker executing a download_video job end-to-end (#7)."""
-    media_dir = tmp_path / "media"
-    layout = JellyfinLayout(media_root=media_dir)
-    nfo = NfoGenerator()
-
-    # Mock YtDlpService
-    mock_downloader = MagicMock()
-    mock_downloader.async_extract_info = AsyncMock(
-        return_value=VideoMetadata(
-            id="vid_worker_1",
-            title="Worker Video Test",
-            channel="Tech Channel",
-            channel_id="UCtech",
-            channel_url="https://youtube.com/@tech",
-            upload_date="2026-11-08",
-            duration=300,
-            description="Detailed tech overview",
-        )
-    )
-
-    dummy_video_path = (
-        media_dir
-        / "tech"
-        / "Tech Channel"
-        / "Season 2026"
-        / "2026-11-08 - Worker Video Test [vid_worker_1].mp4"
-    )
-    dummy_video_path.parent.mkdir(parents=True, exist_ok=True)
-    dummy_video_path.write_bytes(b"dummy mp4")
-
-    mock_downloader.async_download = AsyncMock(
-        return_value=DownloadResult(
-            id="vid_worker_1",
-            metadata=mock_downloader.async_extract_info.return_value,
-            video_path=dummy_video_path,
-            thumbnail_path=None,
-            subtitle_paths=[],
-            file_size=len(b"dummy mp4"),
-        )
-    )
-
-    worker = BackgroundWorker(
-        queue=queue,
-        downloader_service=mock_downloader,
-        layout=layout,
-        nfo=nfo,
-        database=temp_db,
-    )
-
-    # Enqueue a download job with max_height and sponsorblock options
-    payload = {
-        "channel_id": "UCtech",
-        "channel_name": "Tech Channel",
-        "library": "tech",
-        "max_height": 1080,
-        "sponsorblock_remove": ["sponsor"],
-    }
-    if upcoming:
-        payload["url"] = "https://www.youtube.com/watch?v=vid_worker_1"
-    else:
-        payload["video_id"] = "vid_worker_1"
-    job = queue.enqueue("download_video", payload)
-    assert job is not None
-
-    if upcoming:
-        mock_downloader.async_extract_info.side_effect = VideoUpcomingError(7 * 3600)
-        assert asyncio.run(worker.process_next_job())
-        mock_downloader.async_download.assert_not_awaited()
-
-        restarted_queue = JobQueue(temp_db)
-        waiting_job = restarted_queue.get_job(job.id)
-        assert waiting_job is not None
-        assert waiting_job.status == "pending"
-        assert waiting_job.error_message is None
-        assert waiting_job.next_attempt_at is not None
-        delay = datetime.fromisoformat(waiting_job.next_attempt_at) - datetime.now(UTC)
-        assert timedelta(hours=6, minutes=59) < delay <= timedelta(hours=7)
-        assert restarted_queue.claim_next_job() is None
-
-        other_job = restarted_queue.enqueue("retention", {})
-        assert restarted_queue.claim_next_job().id == other_job.id
-        monkeypatch.setattr("app.worker.queue.utc_now_str", lambda: waiting_job.next_attempt_at)
-        mock_downloader.async_extract_info.side_effect = None
-
-    # Process job
-    processed = asyncio.run(worker.process_next_job())
-    assert processed is True
-
-    # Job should be marked completed
-    completed_job = queue.get_job(job.id)
-    assert completed_job is not None
-    assert completed_job.status == "completed"
-    assert completed_job.progress == 100
-    assert completed_job.next_attempt_at is None
-    assert completed_job.payload.get("title") == "Worker Video Test"
-
-    # Companion .nfo file should have been generated
-    expected_nfo = layout.get_episode_nfo_path(dummy_video_path)
-    assert expected_nfo.is_file()
-
-    # Channel tvshow.nfo should have been generated
-    channel_nfo = layout.get_channel_nfo_path("Tech Channel", library="tech")
-    assert channel_nfo.is_file()
-
-    # Video should be recorded in database
-    with temp_db.connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT * FROM videos WHERE id = ?", ("vid_worker_1",))
-        video_row = cursor.fetchone()
-        assert video_row is not None
-        assert video_row["title"] == "Worker Video Test"
-        assert video_row["file_path"] == str(dummy_video_path)
-
-        # Quick download must NOT create an auto-download subscription (auto_download=0)
-        cursor.execute("SELECT * FROM channels WHERE id = ?", ("UCtech",))
-        channel_row = cursor.fetchone()
-        assert channel_row is not None
-        assert channel_row["auto_download"] == 0
-
-
-def test_channel_rename_preserves_folder_continuity(
-    queue: JobQueue,
-    temp_db: Database,
-    tmp_path: Path,
-) -> None:
-    """When a channel changes its name on YouTube, new videos stay in the existing folder."""
-    media_dir = tmp_path / "media"
-    layout = JellyfinLayout(media_root=media_dir)
-    nfo = NfoGenerator()
-
-    # Pre-populate channel in DB
-    with temp_db.connection() as conn:
-        conn.execute(
-            """
-            INSERT INTO channels (id, name, url, folder_name, library, auto_download)
-            VALUES (
-                'UCrename123', 'Old Channel Name', 'https://youtube.com/@old',
-                'Old Folder Name', 'tech', 1
-            )
-            """
-        )
-
-    # Mock YtDlpService returning updated channel name
-    mock_downloader = MagicMock()
-    mock_downloader.async_extract_info = AsyncMock(
-        return_value=VideoMetadata(
-            id="vid_renamed_1",
-            title="Video After Rename",
-            channel="New Channel Name",
-            channel_id="UCrename123",
-            channel_url="https://youtube.com/@new",
-            upload_date="2026-11-08",
-            duration=120,
-            description="Test video",
-        )
-    )
-
-    dummy_video_path = (
-        media_dir
-        / "tech"
-        / "Old Folder Name"
-        / "Season 2026"
-        / "2026-11-08 - Video After Rename [vid_renamed_1].mp4"
-    )
-    dummy_video_path.parent.mkdir(parents=True, exist_ok=True)
-    dummy_video_path.write_bytes(b"dummy mp4")
-
-    mock_downloader.async_download = AsyncMock(
-        return_value=DownloadResult(
-            id="vid_renamed_1",
-            metadata=mock_downloader.async_extract_info.return_value,
-            video_path=dummy_video_path,
-            thumbnail_path=None,
-            subtitle_paths=[],
-            file_size=len(b"dummy mp4"),
-        )
-    )
-
-    worker = BackgroundWorker(
-        queue=queue,
-        downloader_service=mock_downloader,
-        layout=layout,
-        nfo=nfo,
-        database=temp_db,
-    )
-
-    job = queue.enqueue(
+    stub = StubDownloader(monkeypatch, _tech_meta())
+    job = jobs.enqueue(
         "download_video",
         {
-            "video_id": "vid_renamed_1",
-            "channel_id": "UCrename123",
+            "video_id": "vid_worker_1",
+            "channel_id": "UCtech",
+            "channel_name": "Tech Channel",
+            "library": "tech",
+            "max_height": 1080,
+            "sponsorblock_remove": ["sponsor"],
         },
     )
     assert job is not None
 
-    processed = asyncio.run(worker.process_next_job())
-    assert processed is True
+    assert _process_next_job() is True
 
-    # Folder continuity: no 'New Channel Name' directory created
-    new_dir = media_dir / "tech" / "New Channel Name"
-    assert not new_dir.exists()
+    done = jobs.get(job.id)
+    assert (done.status, done.progress, done.error_message) == ("completed", 100, None)
+    assert done.payload["title"] == "Worker Video Test"
+    assert [(o.max_height, o.sponsorblock_remove) for o in stub.download_options] == [
+        (1080, ["sponsor"])
+    ]
 
-    # Old directory was used
-    old_dir = media_dir / "tech" / "Old Folder Name"
-    assert old_dir.exists()
+    channel_dir = config.media_dir / "tech" / "Tech Channel"
+    video_path = channel_dir / "Season 2026" / "2026-11-08 - Worker Video Test [vid_worker_1].mp4"
+    assert video_path.is_file()
+    assert video_path.with_suffix(".nfo").is_file()
+    assert (channel_dir / "tvshow.nfo").is_file()
 
-    # Database updated channel name, preserved folder_name
-    with temp_db.connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT name, folder_name FROM channels WHERE id = 'UCrename123'")
-        row = cursor.fetchone()
-        assert row["name"] == "New Channel Name"
-        assert row["folder_name"] == "Old Folder Name"
+    with connect() as conn:
+        video = conn.execute("SELECT * FROM videos WHERE id = 'vid_worker_1'").fetchone()
+        channel = conn.execute("SELECT * FROM channels WHERE id = 'UCtech'").fetchone()
+    assert (video["title"], video["status"]) == ("Worker Video Test", "completed")
+    assert video["file_path"] == str(video_path)
+    # a one-off download must not subscribe to the channel
+    assert channel["auto_download"] == 0
 
 
-def test_subscription_poller_initial_download_limit_zero(
-    queue: JobQueue, temp_db: Database
-) -> None:
-    """Test initial download limit=0 marks all existing feed videos as skipped."""
-    with temp_db.connection() as conn:
-        conn.execute(
-            """
-            INSERT INTO channels (id, name, url, folder_name, library, auto_download)
-            VALUES (?, ?, ?, ?, ?, 1)
-            """,
-            ("UClimit0", "Limit 0 Channel", "https://youtube.com/@limit0", "Limit 0", "default"),
-        )
-
-    feed_xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">
-     <entry>
-      <yt:videoId>v1</yt:videoId>
-      <yt:channelId>UClimit0</yt:channelId>
-      <title>Video 1</title>
-      <published>2026-11-05T12:00:00Z</published>
-     </entry>
-     <entry>
-      <yt:videoId>v2</yt:videoId>
-      <yt:channelId>UClimit0</yt:channelId>
-      <title>Video 2</title>
-      <published>2026-11-06T12:00:00Z</published>
-     </entry>
-    </feed>
-    """
-
-    client = httpx.Client(
-        transport=httpx.MockTransport(lambda req: httpx.Response(200, text=feed_xml))
+def test_upcoming_video_is_deferred_until_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub = StubDownloader(monkeypatch, _tech_meta())
+    stub.extract_error = VideoUpcomingError(7 * 3600)
+    job = jobs.enqueue(
+        "download_video", {"url": "https://www.youtube.com/watch?v=vid_worker_1", "library": "tech"}
     )
-    poller = SubscriptionPoller(queue=queue, database=temp_db, client=client)
-
-    enqueued = poller.poll_channel("UClimit0", limit=0, mark_skipped_below_limit=True)
-    assert enqueued == []
-    assert queue.claim_next_job() is None
-
-    # Check skipped status in DB
-    with temp_db.connection() as conn:
-        rows = conn.execute(
-            "SELECT id, status FROM videos WHERE channel_id = 'UClimit0'"
-        ).fetchall()
-        assert len(rows) == 2
-        assert all(r["status"] == "skipped" for r in rows)
-
-    # Subsequent polling does not enqueue them
-    second_poll = poller.poll_channel("UClimit0")
-    assert second_poll == []
-
-
-def test_subscription_poller_initial_download_limit_n(queue: JobQueue, temp_db: Database) -> None:
-    """Test initial download limit=N enqueues top N and skips the rest."""
-    with temp_db.connection() as conn:
-        conn.execute(
-            """
-            INSERT INTO channels (id, name, url, folder_name, library, auto_download)
-            VALUES (?, ?, ?, ?, ?, 1)
-            """,
-            ("UClimitN", "Limit N Channel", "https://youtube.com/@limitN", "Limit N", "default"),
-        )
-
-    feed_xml = """<?xml version="1.0" encoding="UTF-8"?>
-    <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns="http://www.w3.org/2005/Atom">
-     <entry>
-      <yt:videoId>v_new</yt:videoId>
-      <yt:channelId>UClimitN</yt:channelId>
-      <title>Video New</title>
-      <published>2026-11-07T12:00:00Z</published>
-     </entry>
-     <entry>
-      <yt:videoId>v_old</yt:videoId>
-      <yt:channelId>UClimitN</yt:channelId>
-      <title>Video Old</title>
-      <published>2026-11-05T12:00:00Z</published>
-     </entry>
-    </feed>
-    """
-
-    client = httpx.Client(
-        transport=httpx.MockTransport(lambda req: httpx.Response(200, text=feed_xml))
-    )
-    poller = SubscriptionPoller(queue=queue, database=temp_db, client=client)
-
-    enqueued = poller.poll_channel("UClimitN", limit=1, mark_skipped_below_limit=True)
-    assert enqueued == ["v_new"]
-
-    job = queue.claim_next_job()
     assert job is not None
-    assert job.payload["video_id"] == "v_new"
 
-    # v_old should be skipped
-    with temp_db.connection() as conn:
-        row = conn.execute("SELECT status FROM videos WHERE id = 'v_old'").fetchone()
-        assert row is not None
-        assert row["status"] == "skipped"
+    assert _process_next_job() is True
+
+    assert stub.download_options == []
+    waiting = jobs.get(job.id)
+    assert (waiting.status, waiting.error_message) == ("pending", None)
+    delay = datetime.fromisoformat(waiting.next_attempt_at) - datetime.now(UTC)
+    assert timedelta(hours=6, minutes=59) < delay <= timedelta(hours=7)
+
+    # the waiting job is not claimable and does not block other jobs
+    assert jobs.claim_next() is None
+    other = jobs.enqueue("retention", {})
+    assert jobs.claim_next().id == other.id
+
+    # once the release time has passed, the same job downloads the video
+    with connect() as conn:
+        conn.execute("UPDATE jobs SET next_attempt_at = ? WHERE id = ?", (utc_str(), job.id))
+    stub.extract_error = None
+    assert _process_next_job() is True
+
+    done = jobs.get(job.id)
+    assert (done.status, done.next_attempt_at) == ("completed", None)
+    assert done.payload["video_id"] == "vid_worker_1"
+    assert list(config.media_dir.rglob("*[[]vid_worker_1[]].mp4"))
+
+
+def test_channel_rename_keeps_existing_folder(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A channel renamed on YouTube keeps downloading into its existing folder."""
+    _insert_channel(name="Old Channel Name", folder_name="Old Folder Name", library="tech")
+    StubDownloader(
+        monkeypatch,
+        VideoMetadata(
+            id="vid_renamed_1",
+            title="Video After Rename",
+            channel="New Channel Name",
+            channel_id=CHANNEL_ID,
+            channel_url="https://youtube.com/@new",
+            upload_date="2026-11-08",
+            duration=120,
+        ),
+    )
+    assert jobs.enqueue("download_video", {"video_id": "vid_renamed_1", "channel_id": CHANNEL_ID})
+
+    assert _process_next_job() is True
+
+    library_dir = config.media_dir / "tech"
+    assert [p.name for p in library_dir.iterdir()] == ["Old Folder Name"]
+    assert list((library_dir / "Old Folder Name").rglob("*[[]vid_renamed_1[]].mp4"))
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT name, folder_name FROM channels WHERE id = ?", (CHANNEL_ID,)
+        ).fetchone()
+    assert (row["name"], row["folder_name"]) == ("New Channel Name", "Old Folder Name")
+
+
+# --- Failures: permanent errors are final, transient ones back off --------------------
+
+
+def test_unavailable_video_is_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    _insert_channel()
+    StubDownloader(monkeypatch).extract_error = VideoUnavailableError("members-only")
+    _serve_feed(monkeypatch, "vid_unavail")
+    assert poller.poll_channel(CHANNEL_ID) == ["vid_unavail"]
+
+    assert _process_next_job() is True
+
+    assert [job.payload["video_id"] for job in _jobs("failed")] == ["vid_unavail"]
+    assert poller.poll_channel(CHANNEL_ID) == []
+
+
+def test_transient_failure_is_retried_after_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    _insert_channel()
+    StubDownloader(monkeypatch).extract_error = RuntimeError("HTTP 503")
+    _serve_feed(monkeypatch, "vid_flaky")
+    now = utc_str()
+    assert poller.poll_channel(CHANNEL_ID) == ["vid_flaky"]
+
+    assert _process_next_job() is True
+
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM videos WHERE id = 'vid_flaky'").fetchone()
+    assert (row["status"], row["attempts"], row["last_error"]) == ("failed", 1, "HTTP 503")
+    assert row["next_attempt_at"] > now
+
+    # backoff not elapsed: skipped
+    assert poller.poll_channel(CHANNEL_ID) == []
+    # backoff elapsed: retried
+    with connect() as conn:
+        conn.execute("UPDATE videos SET next_attempt_at = ? WHERE id = 'vid_flaky'", (now,))
+    assert poller.poll_channel(CHANNEL_ID) == ["vid_flaky"]
+    # maximum attempts reached: given up
+    jobs.mark_completed(jobs.claim_next().id)
+    with connect() as conn:
+        conn.execute(
+            "UPDATE videos SET attempts = ? WHERE id = 'vid_flaky'", (poller.MAX_VIDEO_ATTEMPTS,)
+        )
+    assert poller.poll_channel(CHANNEL_ID) == []
+
+
+# --- Periodic jobs and the lifespan ---------------------------------------------------
+
+
+def test_scheduler_enqueues_each_periodic_job_once() -> None:
+    worker.schedule_periodic_jobs()
+    worker.schedule_periodic_jobs()
+
+    assert sorted(job.type for job in _jobs("pending")) == [
+        "poll_channels",
+        "reconcile",
+        "retention",
+    ]
+
+
+def test_lifespan_runs_the_scheduler(monkeypatch: pytest.MonkeyPatch) -> None:
+    ticked = threading.Event()
+    monkeypatch.setattr(worker, "schedule_periodic_jobs", ticked.set)
+    monkeypatch.setattr(config, "rss_poll_interval", 1)  # shortest interval that can be set
+
+    with TestClient(app):
+        assert ticked.wait(timeout=5.0)
+
+
+def test_worker_runs_poll_channels_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    _insert_channel()
+    _serve_feed(monkeypatch, "vid_polled")
+    job = jobs.enqueue("poll_channels", {})
+    assert job is not None
+
+    assert _process_next_job() is True
+
+    assert jobs.get(job.id).status == "completed"
+    assert [(j.type, j.payload["video_id"]) for j in _jobs("pending")] == [
+        ("download_video", "vid_polled")
+    ]
+
+
+def test_worker_runs_retention_job() -> None:
+    _insert_channel()
+    now = datetime.now(UTC)
+    with connect() as conn:
+        conn.execute("UPDATE channels SET retention_days = 7 WHERE id = ?", (CHANNEL_ID,))
+    _insert_video("vid_keep01", now - timedelta(days=1))
+    _insert_video("vid_old001", now - timedelta(days=10))
+    job = jobs.enqueue("retention", {})
+    assert job is not None
+
+    assert _process_next_job() is True
+
+    assert jobs.get(job.id).status == "completed"
+    with connect() as conn:
+        statuses = {r["id"]: r["status"] for r in conn.execute("SELECT id, status FROM videos")}
+    assert statuses == {"vid_keep01": "completed", "vid_old001": "deleted"}
+
+
+# --- Download pipeline with the real downloader module and a faked yt-dlp ---------------
+
+
+def _video_info(video_id: str, upload_date: str = "20240315") -> dict[str, Any]:
+    return {
+        "_type": "video",
+        "id": video_id,
+        "title": f"Synthetic {video_id}",
+        "channel": CHANNEL_NAME,
+        "uploader": CHANNEL_NAME,
+        "channel_id": CHANNEL_ID,
+        "channel_url": f"https://www.youtube.com/channel/{CHANNEL_ID}",
+        "upload_date": upload_date,
+        "duration": 60,
+        "ext": "mp4",
+        "webpage_url": f"https://www.youtube.com/watch?v={video_id}",
+    }
+
+
+CHANNEL_INFO = {
+    "_type": "playlist",
+    "id": CHANNEL_ID,
+    "channel_id": CHANNEL_ID,
+    "channel": CHANNEL_NAME,
+    "thumbnails": [
+        {"id": "banner_uncropped", "url": "https://synthetic.invalid/banner.jpg"},
+        {"id": "avatar_uncropped", "url": "https://synthetic.invalid/avatar.jpg"},
+    ],
+    "entries": [],
+}
+
+
+class FakeYoutubeDL:
+    """Minimal stand-in for `yt_dlp.YoutubeDL`.
+
+    `infos` maps video and playlist IDs to info dicts; channel URLs return CHANNEL_INFO.
+    A download reports 50 % progress and writes a dummy file at the output template.
+    """
+
+    infos: dict[str, dict[str, Any]] = {}
+    extract_calls: list[str] = []
+
+    def __init__(self, params: dict[str, Any] | None = None) -> None:
+        self.params = params or {}
+
+    def __enter__(self) -> FakeYoutubeDL:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def extract_info(self, url: str, download: bool = True) -> dict[str, Any]:
+        assert download is False
+        self.extract_calls.append(url)
+        match = re.search(r"[?&](?:v|list)=([\w-]+)", url)
+        if match:
+            return copy.deepcopy(self.infos[match.group(1)])
+        if "/channel/" in url:
+            return copy.deepcopy(CHANNEL_INFO)
+        raise AssertionError(f"FakeYoutubeDL: unexpected URL {url!r}")
+
+    def process_ie_result(self, info: dict[str, Any], download: bool = True) -> dict[str, Any]:
+        assert download is True
+        for hook in self.params.get("progress_hooks") or []:
+            hook({"status": "downloading", "downloaded_bytes": 50, "total_bytes": 100})
+        path = Path(self.params["outtmpl"]["default"].replace("%(ext)s", info["ext"]))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"dummy mp4")
+        return info | {"requested_downloads": [{"filepath": str(path)}]}
+
+    def urlopen(self, url: str) -> io.BytesIO:
+        return io.BytesIO(FAKE_JPEG)
+
+
+@pytest.fixture
+def fake_ydl(monkeypatch: pytest.MonkeyPatch) -> type[FakeYoutubeDL]:
+    fake = type("FakeYDL", (FakeYoutubeDL,), {"infos": {}, "extract_calls": []})
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", fake)
+    return fake
+
+
+def _run_download(payload: dict[str, Any]) -> str:
+    job = jobs.enqueue("download_video", payload)
+    assert job is not None
+    assert _process_next_job() is True
+    done = jobs.get(job.id)
+    assert done.status == "completed", done.error_message
+    return job.id
+
+
+def test_video_metadata_is_extracted_only_once(fake_ydl: type[FakeYoutubeDL]) -> None:
+    fake_ydl.infos["synthvid001"] = _video_info("synthvid001")
+
+    _run_download({"video_id": "synthvid001"})
+
+    assert list(config.media_dir.rglob("*[[]synthvid001[]].mp4"))
+    # the channel artwork lookup is a separate extraction and not counted
+    assert len([url for url in fake_ydl.extract_calls if "synthvid001" in url]) == 1
+
+
+def test_download_progress_is_written_to_job(fake_ydl: type[FakeYoutubeDL]) -> None:
+    fake_ydl.infos["synthvid002"] = _video_info("synthvid002")
+    # Record every progress write of a running job (completion sets 100 at the end)
+    with connect() as conn:
+        conn.execute("CREATE TABLE progress_log (job_id TEXT, progress INTEGER)")
+        conn.execute(
+            """
+            CREATE TRIGGER log_progress AFTER UPDATE OF progress ON jobs
+            WHEN NEW.status = 'running'
+            BEGIN
+                INSERT INTO progress_log VALUES (NEW.id, NEW.progress);
+            END
+            """
+        )
+
+    job_id = _run_download({"video_id": "synthvid002"})
+
+    with connect() as conn:
+        values = [
+            row["progress"]
+            for row in conn.execute("SELECT progress FROM progress_log WHERE job_id = ?", (job_id,))
+        ]
+    assert values == [50]
+
+
+def test_playlist_enqueues_one_job_per_video(fake_ydl: type[FakeYoutubeDL]) -> None:
+    ids = ["synthpl0001", "synthpl0002", "synthpl0003"]
+    fake_ydl.infos["PLsynth"] = {
+        "_type": "playlist",
+        "id": "PLsynth",
+        "title": "Synthetic Playlist",
+        "entries": [
+            {
+                "_type": "url",
+                "ie_key": "Youtube",
+                "id": video_id,
+                "url": f"https://www.youtube.com/watch?v={video_id}",
+                "title": f"Synthetic {video_id}",
+                "channel_id": CHANNEL_ID,
+                "channel": CHANNEL_NAME,
+            }
+            for video_id in ids
+        ],
+    }
+
+    playlist_job_id = _run_download(
+        {"url": "https://www.youtube.com/playlist?list=PLsynth", "library": "kids"}
+    )
+
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT payload FROM jobs WHERE status = 'pending' AND id != ?", (playlist_job_id,)
+        ).fetchall()
+    payloads = sorted((json.loads(row["payload"]) for row in rows), key=lambda p: p["video_id"])
+    assert [p["video_id"] for p in payloads] == ids
+    assert {p["library"] for p in payloads} == {"kids"}
+    assert not list(config.media_dir.rglob("*.mp4"))
+
+
+def _episode_of(video_id: str) -> int:
+    (nfo,) = config.media_dir.rglob(f"*[[]{video_id}[]].nfo")
+    return int(ET.parse(nfo).getroot().findtext("episode"))
+
+
+def test_episode_numbers_come_from_date_and_daily_counter(fake_ydl: type[FakeYoutubeDL]) -> None:
+    fake_ydl.infos["synthjul001"] = _video_info("synthjul001", "20240704")
+    fake_ydl.infos["synthmar001"] = _video_info("synthmar001", "20240315")
+    fake_ydl.infos["synthjul002"] = _video_info("synthjul002", "20240704")
+
+    # downloaded out of chronological order on purpose
+    for video_id in ("synthjul001", "synthmar001", "synthjul002"):
+        _run_download({"video_id": video_id})
+
+    assert _episode_of("synthmar001") == 31501
+    assert _episode_of("synthjul001") == 70401
+    assert _episode_of("synthjul002") == 70402
+
+
+def test_channel_poster_is_written_on_first_download(fake_ydl: type[FakeYoutubeDL]) -> None:
+    fake_ydl.infos["synthvid005"] = _video_info("synthvid005")
+
+    _run_download({"video_id": "synthvid005"})
+
+    poster = config.media_dir / "default" / CHANNEL_NAME / "poster.jpg"
+    assert poster.read_bytes() == FAKE_JPEG
+
+
+# --- One-off downloads and re-downloads ---
+
+SAMPLE_META = VideoMetadata(
+    id="vidA0001",
+    title="Synthetic Test Video",
+    channel="Synthetic Channel",
+    channel_id="UCsynthetic0001",
+    channel_url="https://www.youtube.com/channel/UCsynthetic0001",
+    upload_date="2026-03-15",
+    duration=120,
+    description="Synthetic description",
+)
+
+
+@pytest.fixture
+def fake_downloader(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Downloader that returns SAMPLE_META and writes a dummy file where the worker asks."""
+
+    def download(
+        meta: VideoMetadata, options: DownloadOptions, output_dir: Path, stem: str, on_progress: Any
+    ) -> DownloadResult:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        video_path = output_dir / f"{stem}.mp4"
+        video_path.write_bytes(b"dummy mp4")
+        return DownloadResult(video_path, None, 9)
+
+    monkeypatch.setattr(downloader, "extract_info", lambda url, options=None: SAMPLE_META)
+    monkeypatch.setattr(downloader, "download", download)
+    monkeypatch.setattr(downloader, "fetch_channel_artwork", lambda url, target_dir: "")
+
+
+def run_download_job(payload: dict[str, Any]) -> jobs.Job:
+    job = jobs.enqueue("download_video", payload)
+    assert job is not None
+    assert asyncio.run(worker.process_next_job()) is True
+    finished = jobs.get(job.id)
+    assert finished is not None
+    return finished
+
+
+@pytest.mark.usefixtures("fake_downloader")
+def test_quick_download_uses_channel_from_metadata() -> None:
+    """A job with only url + library files the video under the channel yt-dlp reports."""
+    job = run_download_job(
+        {"url": "https://www.youtube.com/watch?v=vidA0001", "library": "default"}
+    )
+
+    assert job.status == "completed", job.error_message
+    season = config.media_dir / "default" / "Synthetic Channel" / "Season 2026"
+    assert [p.name for p in season.glob("*.mp4")] == [
+        "2026-03-15 - Synthetic Test Video [vidA0001].mp4"
+    ]
+    assert not (config.media_dir / "default" / "Unknown Channel").exists()
+    with connect() as conn:
+        row = conn.execute("SELECT channel_id FROM videos WHERE id = 'vidA0001'").fetchone()
+    assert row["channel_id"] == "UCsynthetic0001"
+
+
+@pytest.mark.usefixtures("fake_downloader")
+def test_redownload_keeps_pin_and_created_at() -> None:
+    payload = {
+        "video_id": "vidA0001",
+        "channel_id": "UCsynthetic0001",
+        "channel_name": "Synthetic Channel",
+        "library": "default",
+    }
+    assert run_download_job(payload).status == "completed"
+    original_created = "2020-01-01T00:00:00Z"
+    with connect() as conn:
+        conn.execute(
+            "UPDATE videos SET is_pinned = 1, created_at = ? WHERE id = 'vidA0001'",
+            (original_created,),
+        )
+
+    assert run_download_job(payload).status == "completed"
+
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT is_pinned, created_at, status FROM videos WHERE id = 'vidA0001'"
+        ).fetchone()
+    assert row["status"] == "completed"
+    assert row["is_pinned"] == 1
+    assert row["created_at"] == original_created
+
+
+def test_percent_in_title_is_kept_literally(monkeypatch: pytest.MonkeyPatch) -> None:
+    """yt-dlp must not interpolate `%` sequences of a title in its output template."""
+    real_ydl = downloader.yt_dlp.YoutubeDL
+    title = "a%%b %(id)s"
+    info = {
+        "_type": "video",
+        "id": "synthPct001",
+        "title": title,
+        "channel": "Synthetic Channel",
+        "channel_id": "UCsynthetic0001",
+        "upload_date": "20240315",
+        "duration": 60,
+        "ext": "mp4",
+    }
+
+    class FakeYoutubeDL:
+        """Writes the "download" where real yt-dlp would, given the outtmpl it was handed."""
+
+        def __init__(self, params: dict[str, Any]) -> None:
+            self.params = params
+
+        def __enter__(self) -> FakeYoutubeDL:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
+            return dict(info)
+
+        def process_ie_result(self, ie_result: dict[str, Any], download: bool) -> dict[str, Any]:
+            with real_ydl({"outtmpl": self.params["outtmpl"], "quiet": True}) as ydl:
+                path = Path(ydl.prepare_filename(ie_result))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"dummy mp4")
+            return {**ie_result, "requested_downloads": [{"filepath": str(path)}]}
+
+    monkeypatch.setattr(downloader.yt_dlp, "YoutubeDL", FakeYoutubeDL)
+    monkeypatch.setattr(downloader, "fetch_channel_artwork", lambda url, target_dir: "")
+
+    job = run_download_job({"video_id": "synthPct001"})
+
+    assert job.status == "completed", job.error_message
+    names = [p.name for p in config.media_dir.rglob("*.mp4")]
+    assert names == [f"2024-03-15 - {title} [synthPct001].mp4"]

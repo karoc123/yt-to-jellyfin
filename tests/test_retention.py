@@ -1,228 +1,173 @@
-"""Tests for retention rules (TTL, max count), video pinning, and safe deletion."""
+"""Retention rules (age, count), pinning and deletion of video files."""
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
-from app.db.database import Database
-from app.retention import (
-    RetentionConfig,
-    RetentionEngine,
-    delete_video_artifacts,
-)
+from app import retention, settings
+from app.config import config
+from app.db import connect, utc_str
 
 
-@pytest.fixture
-def temp_db(tmp_path: Path) -> Database:
-    db_file = tmp_path / "retention_test.db"
-    db = Database(db_path=db_file)
-    db.run_migrations()
-    return db
+def add_channel(channel_id: str, **rules: int) -> None:
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO channels (id, name, url, folder_name, retention_days, retention_count)
+            VALUES (?, 'Synthetic Channel', 'https://youtube.com/@synthetic', 'Synthetic', ?, ?)
+            """,
+            (channel_id, rules.get("retention_days"), rules.get("retention_count")),
+        )
 
 
-@pytest.fixture
-def engine(temp_db: Database) -> RetentionEngine:
-    return RetentionEngine(database=temp_db)
+def add_video(
+    video_id: str,
+    channel_id: str,
+    published_at: str,
+    file_path: Path | None = None,
+    pinned: bool = False,
+) -> None:
+    with connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO videos (id, channel_id, title, published_at, file_path, is_pinned)
+            VALUES (?, ?, 'Synthetic Video', ?, ?, ?)
+            """,
+            (video_id, channel_id, published_at, str(file_path) if file_path else None, pinned),
+        )
 
 
-def test_delete_video_artifacts(tmp_path: Path) -> None:
-    """Test atomic filesystem cleanup of video, NFO, thumbnail, and subtitles (#10)."""
+def completed_ids(channel_id: str) -> list[str]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT id FROM videos WHERE channel_id = ? AND status = 'completed' ORDER BY id",
+            (channel_id,),
+        ).fetchall()
+    return [row["id"] for row in rows]
+
+
+def test_delete_video_files_removes_companions_and_empty_season(tmp_path: Path) -> None:
     season_dir = tmp_path / "Channel" / "Season 2026"
     season_dir.mkdir(parents=True)
+    stem = "2026-11-08 - My Video [vid123]"
+    video = season_dir / f"{stem}.mp4"
+    for name in (f"{stem}.mp4", f"{stem}.nfo", f"{stem}-thumb.jpg", f"{stem}.en.vtt"):
+        (season_dir / name).write_bytes(b"synthetic")
+    extra = tmp_path / "elsewhere.nfo"
+    extra.write_text("<episodedetails/>")
 
-    video_file = season_dir / "2026-11-08 - My Video [vid123].mp4"
-    video_file.write_bytes(b"dummy video")
+    retention.delete_video_files(str(video), str(extra), None)
 
-    nfo_file = season_dir / "2026-11-08 - My Video [vid123].nfo"
-    nfo_file.write_text("<episodedetails/>")
-
-    thumb_file = season_dir / "2026-11-08 - My Video [vid123]-thumb.jpg"
-    thumb_file.write_bytes(b"dummy thumb")
-
-    sub_en = season_dir / "2026-11-08 - My Video [vid123].en.vtt"
-    sub_en.write_text("WEBVTT")
-
-    sub_de = season_dir / "2026-11-08 - My Video [vid123].de.vtt"
-    sub_de.write_text("WEBVTT")
-
-    deleted = delete_video_artifacts(
-        video_path=video_file,
-        nfo_path=nfo_file,
-        thumbnail_path=thumb_file,
-    )
-
-    assert len(deleted) >= 4
-
-    assert video_file not in season_dir.iterdir() if season_dir.exists() else True
-    assert not video_file.exists()
-    assert not nfo_file.exists()
-    assert not thumb_file.exists()
-    assert not sub_en.exists()
-    assert not sub_de.exists()
-
-    # Empty parent season directory should have been cleaned up
+    assert not extra.exists()
     assert not season_dir.exists()
+    assert season_dir.parent.is_dir()
 
 
-def test_video_pinning(engine: RetentionEngine, temp_db: Database) -> None:
-    """Test pinning and unpinning videos to protect them from deletion (#10)."""
-    with temp_db.connection() as conn:
-        conn.execute(
-            """
-            INSERT INTO channels (id, name, url, folder_name)
-            VALUES (?, ?, ?, ?)
-            """,
-            ("UCpin", "Pinned Channel", "https://youtube.com/@pin", "Pinned Channel"),
-        )
-        conn.execute(
-            """
-            INSERT INTO videos (id, channel_id, title, published_at, is_pinned)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            ("vid_pinned", "UCpin", "Important Video", "2026-11-01T12:00:00Z", 0),
-        )
+def test_delete_video_files_keeps_season_with_other_videos(tmp_path: Path) -> None:
+    season_dir = tmp_path / "Channel" / "Season 2026"
+    season_dir.mkdir(parents=True)
+    video = season_dir / "2026-11-08 - My Video [vid123].mp4"
+    video.write_bytes(b"synthetic")
+    other = season_dir / "2026-11-09 - Other Video [vid456].mp4"
+    other.write_bytes(b"synthetic")
 
-    # Pin video
-    assert engine.set_pin_status("vid_pinned", True) is True
-    with temp_db.connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT is_pinned FROM videos WHERE id = ?", ("vid_pinned",))
-        assert cursor.fetchone()["is_pinned"] == 1
+    retention.delete_video_files(str(video))
 
-    # Attempt to delete pinned video without force
-    result = engine.delete_video("vid_pinned", force=False)
-    assert result.success is False
-    assert "pinned" in result.reason.lower()
-
-    # Unpin video
-    assert engine.set_pin_status("vid_pinned", False) is True
-    result_unpinned = engine.delete_video("vid_pinned", force=False)
-    assert result_unpinned.success is True
-
-    # Record stays as tombstone without file references
-    with temp_db.connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT status, file_path FROM videos WHERE id = ?", ("vid_pinned",))
-        row = cursor.fetchone()
-        assert row["status"] == "deleted"
-        assert row["file_path"] is None
+    assert list(season_dir.iterdir()) == [other]
 
 
-def test_retention_ttl_rules(engine: RetentionEngine, temp_db: Database, tmp_path: Path) -> None:
-    """Test TTL expiration (videos older than X days) (#9)."""
+def test_pinned_video_is_protected_until_unpinned(tmp_path: Path) -> None:
+    video_file = tmp_path / "pinned.mp4"
+    video_file.write_bytes(b"synthetic")
+    add_channel("UCpin")
+    add_video("vid_pinned", "UCpin", "2026-11-01T12:00:00Z", video_file)
+
+    assert retention.set_pin("vid_pinned", True) is True
+    assert retention.set_pin("unknown_video", True) is False
+    assert retention.delete_video("vid_pinned") is False
+    assert video_file.exists()
+
+    assert retention.set_pin("vid_pinned", False) is True
+    assert retention.delete_video("vid_pinned") is True
+    assert not video_file.exists()
+
+    # The row stays as tombstone without file references
+    with connect() as conn:
+        row = conn.execute("SELECT status, file_path FROM videos WHERE id = 'vid_pinned'")
+        assert tuple(row.fetchone()) == ("deleted", None)
+    assert retention.delete_video("vid_pinned") is False
+
+
+def test_force_deletes_pinned_video() -> None:
+    add_channel("UCpin")
+    add_video("vid_pinned", "UCpin", "2026-11-01T12:00:00Z", pinned=True)
+
+    assert retention.delete_video("vid_pinned", force=True) is True
+    assert completed_ids("UCpin") == []
+
+
+def test_age_rule_deletes_old_unpinned_videos(tmp_path: Path) -> None:
     now = datetime.now(UTC)
-    old_date = (now - timedelta(days=40)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    recent_date = (now - timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    old = utc_str(now - timedelta(days=40))
+    recent = utc_str(now - timedelta(days=5))
+    files = {name: tmp_path / f"{name}.mp4" for name in ("old", "recent", "pinned")}
+    for path in files.values():
+        path.write_bytes(b"synthetic")
 
-    v_old_path = tmp_path / "old.mp4"
-    v_old_path.write_bytes(b"old")
-    v_recent_path = tmp_path / "recent.mp4"
-    v_recent_path.write_bytes(b"recent")
-    v_pinned_path = tmp_path / "pinned.mp4"
-    v_pinned_path.write_bytes(b"pinned")
+    add_channel("UCttl", retention_days=30)
+    add_video("vid_old", "UCttl", old, files["old"])
+    add_video("vid_recent", "UCttl", recent, files["recent"])
+    add_video("vid_pinned_old", "UCttl", old, files["pinned"], pinned=True)
 
-    with temp_db.connection() as conn:
-        conn.execute(
-            """
-            INSERT INTO channels (id, name, url, folder_name, retention_days)
-            VALUES (?, ?, ?, ?, 30)
-            """,
-            ("UCttl", "TTL Channel", "https://youtube.com/@ttl", "TTL Channel"),
-        )
-        # Old video (>30 days) -> should be deleted
-        conn.execute(
-            """
-            INSERT INTO videos (id, channel_id, title, published_at, file_path, is_pinned)
-            VALUES (?, ?, ?, ?, ?, 0)
-            """,
-            ("vid_old", "UCttl", "Old Video", old_date, str(v_old_path)),
-        )
-        # Recent video (<30 days) -> should be kept
-        conn.execute(
-            """
-            INSERT INTO videos (id, channel_id, title, published_at, file_path, is_pinned)
-            VALUES (?, ?, ?, ?, ?, 0)
-            """,
-            ("vid_recent", "UCttl", "Recent Video", recent_date, str(v_recent_path)),
-        )
-        # Old video BUT pinned -> should be kept
-        conn.execute(
-            """
-            INSERT INTO videos (id, channel_id, title, published_at, file_path, is_pinned)
-            VALUES (?, ?, ?, ?, ?, 1)
-            """,
-            ("vid_pinned_old", "UCttl", "Pinned Old Video", old_date, str(v_pinned_path)),
-        )
-
-    # Evaluate retention
-    results = engine.evaluate_channel_retention("UCttl")
-    deleted_ids = [r.video_id for r in results]
-
-    assert deleted_ids == ["vid_old"]
-    assert not v_old_path.exists()
-    assert v_recent_path.exists()
-    assert v_pinned_path.exists()
+    assert retention.apply_retention("UCttl") == ["vid_old"]
+    assert not files["old"].exists()
+    assert files["recent"].exists()
+    assert files["pinned"].exists()
 
 
-def test_retention_count_rules(engine: RetentionEngine, temp_db: Database) -> None:
-    """Test max episode count limit (keep latest N videos per channel) (#9)."""
-    with temp_db.connection() as conn:
-        conn.execute(
-            """
-            INSERT INTO channels (id, name, url, folder_name, retention_count)
-            VALUES (?, ?, ?, ?, 2)
-            """,
-            ("UCcount", "Count Channel", "https://youtube.com/@count", "Count Channel"),
-        )
-        # Insert 4 videos with descending publish dates
-        for i in range(1, 5):
-            conn.execute(
-                """
-                INSERT INTO videos (id, channel_id, title, published_at, is_pinned)
-                VALUES (?, ?, ?, ?, 0)
-                """,
-                (f"v{i}", "UCcount", f"Video {i}", f"2026-11-0{i}T12:00:00Z"),
-            )
+def test_count_rule_keeps_newest_videos() -> None:
+    add_channel("UCcount", retention_count=2)
+    for day in range(1, 5):
+        add_video(f"v{day}", "UCcount", f"2026-11-0{day}T12:00:00Z")
 
-    # Retention max_count is 2, so oldest 2 (v1, v2) should be removed
-    results = engine.evaluate_channel_retention("UCcount")
-    deleted_ids = {r.video_id for r in results}
-
-    assert deleted_ids == {"v1", "v2"}
-
-    with temp_db.connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT id FROM videos WHERE channel_id = 'UCcount' AND status = 'completed' "
-            "ORDER BY id"
-        )
-        remaining = [r["id"] for r in cursor.fetchall()]
-        assert remaining == ["v3", "v4"]
+    assert set(retention.apply_retention("UCcount")) == {"v1", "v2"}
+    assert completed_ids("UCcount") == ["v3", "v4"]
 
 
-def test_global_retention_defaults(engine: RetentionEngine, temp_db: Database) -> None:
-    """Test fallback to global retention config when channel has no overrides."""
-    with temp_db.connection() as conn:
-        conn.execute(
-            """
-            INSERT INTO channels (id, name, url, folder_name)
-            VALUES (?, ?, ?, ?)
-            """,
-            ("UCglobal", "Global Channel", "https://youtube.com/@g", "Global Channel"),
-        )
-        for i in range(1, 4):
-            conn.execute(
-                """
-                INSERT INTO videos (id, channel_id, title, published_at, is_pinned)
-                VALUES (?, ?, ?, ?, 0)
-                """,
-                (f"g{i}", "UCglobal", f"Global {i}", f"2026-11-0{i}T12:00:00Z"),
-            )
+def test_no_rule_deletes_nothing() -> None:
+    add_channel("UCkeep")
+    add_video("k1", "UCkeep", "2020-01-01T12:00:00Z")
 
-    # Channel has NULL retention_count, evaluate with global max_count=1
-    cfg = RetentionConfig(max_count=1)
-    results = engine.evaluate_channel_retention("UCglobal", global_config=cfg)
-    deleted_ids = {r.video_id for r in results}
+    assert retention.apply_retention("UCkeep") == []
+    assert retention.apply_retention("UCunknown") == []
+    assert completed_ids("UCkeep") == ["k1"]
 
-    assert deleted_ids == {"g1", "g2"}
+
+@pytest.mark.parametrize("source", ["setting", "environment"])
+def test_global_rule_applies_to_channels_without_own_rule(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    add_channel("UCglobal")
+    add_channel("UCown", retention_count=3)
+    for channel_id, prefix in (("UCglobal", "g"), ("UCown", "o")):
+        for day in range(1, 4):
+            add_video(f"{prefix}{day}", channel_id, f"2026-11-0{day}T12:00:00Z")
+
+    if source == "setting":
+        settings.save({"retention_count": "1"})
+    else:
+        monkeypatch.setattr(config, "retention_count", 1)
+
+    deleted = retention.apply_retention_all()
+    assert {channel: set(ids) for channel, ids in deleted.items()} == {"UCglobal": {"g1", "g2"}}
+    assert completed_ids("UCown") == ["o1", "o2", "o3"]
+
+
+def test_channel_retention_count_zero_means_unlimited() -> None:
+    add_channel("UCzero", retention_count=0)
+    for i in range(3):
+        add_video(f"z{i}", "UCzero", utc_str(datetime.now(UTC) - timedelta(days=i)))
+
+    assert retention.apply_retention("UCzero") == []
+    assert completed_ids("UCzero") == ["z0", "z1", "z2"]
