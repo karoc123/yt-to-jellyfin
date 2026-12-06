@@ -1,5 +1,7 @@
 """HTML pages: download queue, library browser, subscriptions and settings."""
 
+import re
+import sqlite3
 import zlib
 from pathlib import Path
 from typing import Any
@@ -14,55 +16,32 @@ from app.actions import channel_poster_path
 from app.config import config
 from app.db import get_conn
 from app.jobs import Job
-from app.worker import PERIODIC_JOBS
 
 templates = Jinja2Templates(directory=Path(__file__).parent / "templates")
-# Libraries are read at render time
-templates.env.globals["library_options"] = settings.get_libraries
 
 
 def filesize(num_bytes: int | None) -> str:
     """Human readable size with binary steps, e.g. "350 MB" or "1.2 GB"."""
     size = float(num_bytes or 0)
-    units = ("B", "KB", "MB", "GB", "TB")
-    step = 0
-    while size >= 1024 and step < len(units) - 1:
+    units = ["B", "KB", "MB", "GB", "TB"]
+    while size >= 1024 and len(units) > 1:
         size /= 1024
-        step += 1
-    unit = units[step]
-    if unit == "B" or size >= 10:
-        return f"{size:.0f} {unit}"
-    return f"{size:.1f} {unit}"
-
-
-templates.env.filters["filesize"] = filesize
+        units.pop(0)
+    return f"{size:.0f} {units[0]}" if units[0] == "B" or size >= 10 else f"{size:.1f} {units[0]}"
 
 
 def duration(seconds: float | None) -> str:
     """Clock-style video length, e.g. "38:12" or "1:02:44"; empty when unknown."""
     if not seconds:
         return ""
-    total = int(seconds)
-    hours, rest = divmod(total, 3600)
-    minutes, secs = divmod(rest, 60)
+    minutes, secs = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
     return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
 
 
 def avatar_hue(name: str | None) -> int:
     """Stable colour slot (0-7) for a channel's letter avatar."""
-    return zlib.crc32((name or "").encode("utf-8")) % 8
-
-
-templates.env.filters["duration"] = duration
-templates.env.filters["avatar_hue"] = avatar_hue
-
-BROWSER_PAGE_SIZE = 24
-
-
-def _like_pattern(term: str) -> str:
-    """`%term%` for `LIKE ... ESCAPE '\\'` with the term's own wildcards escaped."""
-    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    return f"%{escaped}%"
+    return zlib.crc32((name or "").encode()) % 8
 
 
 # Flash messages selected by `?msg=<key>[&n=<count>]` after a redirect. Only these fixed
@@ -73,6 +52,8 @@ FLASH_MESSAGES = {
     "job_cancelled": ("status", "Job cancelled."),
     "job_not_retryable": ("alert", "Only failed or cancelled jobs can be retried."),
     "job_not_cancellable": ("alert", "Running jobs cannot be cancelled."),
+    "job_removed": ("status", "Job removed from the queue."),
+    "job_not_removable": ("alert", "Only failed or cancelled jobs can be removed."),
     "video_pinned": ("status", "Video pinned and protected from retention."),
     "video_unpinned": ("status", "Video unpinned."),
     "video_deleted": ("status", "Video deleted."),
@@ -132,91 +113,74 @@ def flash_message(request: Request) -> dict[str, str] | None:
     return {"role": role, "text": formatted}
 
 
-templates.env.globals["flash_message"] = flash_message
+templates.env.filters |= {"filesize": filesize, "duration": duration, "avatar_hue": avatar_hue}
+# Libraries are read at render time
+templates.env.globals |= {"library_options": settings.get_libraries, "flash_message": flash_message}
 
-router = APIRouter(tags=["views"])
+router = APIRouter()
 
-
-JOB_STATUS_LABELS = {
-    "pending": "Pending",
-    "running": "Running",
-    "completed": "Completed",
-    "failed": "Failed",
-    "cancelled": "Cancelled",
-}
-templates.env.globals["job_status_labels"] = JOB_STATUS_LABELS
-
-
+BROWSER_PAGE_SIZE = 24
 RECENT_VIDEOS_LIMIT = 12
 
 
-def _queue_context(conn: Any, lib: str | None) -> dict[str, Any]:
-    """Open user-facing jobs and recently downloaded videos (optionally filtered by library).
+def _library_clause(lib: str | None, column: str = "c.library") -> tuple[str, list[str]]:
+    """SQL condition and its parameters restricting a query to the active library."""
+    return (f" AND {column} = ?", [lib]) if lib and lib != "all" else ("", [])
+
+
+def _render(request: Request, name: str, lib: str | None, **context: Any) -> HTMLResponse:
+    return templates.TemplateResponse(
+        request=request, name=name, context={"current_lib": lib or "all", **context}
+    )
+
+
+def _queue_context(conn: sqlite3.Connection, lib: str | None) -> dict[str, Any]:
+    """Open download jobs and recently downloaded videos.
 
     Completed jobs are not listed: their result shows up as a video under "Recently
     downloaded", which reads from the videos table and so outlives job cleanup.
     """
-    # Maintenance jobs are not shown in the download queue
-    query = f"""
+    clause, params = _library_clause(lib, "COALESCE(json_extract(payload, '$.library'), 'default')")
+    rows = conn.execute(
+        f"""
         SELECT * FROM jobs
-        WHERE type NOT IN ({", ".join("?" * len(PERIODIC_JOBS))}) AND status != 'completed'
-    """
-    params: list[Any] = list(PERIODIC_JOBS)
-    if lib and lib != "all":
-        query += " AND COALESCE(json_extract(payload, '$.library'), 'default') = ?"
-        params.append(lib)
-    query += " ORDER BY created_at DESC LIMIT 20"
-    jobs = [Job.from_row(r) for r in conn.execute(query, params).fetchall()]
-
-    recent_query = """
+        WHERE type = 'download_video' AND status != 'completed' {clause}
+        ORDER BY created_at DESC LIMIT 20
+        """,
+        params,
+    )
+    jobs = [Job.from_row(row) for row in rows]
+    clause, params = _library_clause(lib)
+    recent_videos = conn.execute(
+        f"""
         SELECT v.id, v.title, v.duration, v.thumbnail_path, v.is_pinned, v.created_at,
                v.channel_id, c.name AS channel_name, c.library
         FROM videos v JOIN channels c ON c.id = v.channel_id
-        WHERE v.status = 'completed'
-    """
-    recent_params: list[Any] = []
-    if lib and lib != "all":
-        recent_query += " AND c.library = ?"
-        recent_params.append(lib)
-    recent_query += " ORDER BY v.created_at DESC LIMIT ?"
-    recent_params.append(RECENT_VIDEOS_LIMIT)
-    recent_videos = [dict(r) for r in conn.execute(recent_query, recent_params).fetchall()]
-
+        WHERE v.status = 'completed' {clause}
+        ORDER BY v.created_at DESC LIMIT ?
+        """,
+        [*params, RECENT_VIDEOS_LIMIT],
+    ).fetchall()
     return {
-        "current_lib": lib or "all",
         "jobs": jobs,
         "recent_videos": recent_videos,
         "queue_active": any(job.status in ("pending", "running") for job in jobs),
     }
 
 
-@router.get("/", response_class=HTMLResponse)
-async def view_home(
-    request: Request,
-    lib: str | None = None,
-    conn=Depends(get_conn),
-) -> HTMLResponse:
-    """Quick Download and active queue view."""
-    return templates.TemplateResponse(
-        request=request,
-        name="index.html",
-        context={"active_page": "home", **_queue_context(conn, lib)},
-    )
+@router.get("/")
+async def view_home(request: Request, lib: str | None = None, conn=Depends(get_conn)):
+    """Quick download form and the queue."""
+    return _render(request, "index.html", lib, active_page="home", **_queue_context(conn, lib))
 
 
-@router.get("/partials/queue", response_class=HTMLResponse)
-async def view_queue_partial(
-    request: Request,
-    lib: str | None = None,
-    conn=Depends(get_conn),
-) -> HTMLResponse:
+@router.get("/partials/queue")
+async def view_queue_partial(request: Request, lib: str | None = None, conn=Depends(get_conn)):
     """Queue fragment for HTMX polling and swaps after retry/cancel."""
-    return templates.TemplateResponse(
-        request=request, name="components/queue.html", context=_queue_context(conn, lib)
-    )
+    return _render(request, "components/queue.html", lib, **_queue_context(conn, lib))
 
 
-@router.get("/browser", response_class=HTMLResponse)
+@router.get("/browser")
 async def view_browser(
     request: Request,
     channel_id: str | None = None,
@@ -224,146 +188,101 @@ async def view_browser(
     q: str = "",
     page: int = 1,
     conn=Depends(get_conn),
-) -> HTMLResponse:
-    """Two-tier library browser: channel grid or a channel's (searchable, paged) videos."""
-    cursor = conn.cursor()
-
-    active_channel = None
-    videos: list[dict] = []
-    channels: list[dict] = []
-    pagination: dict[str, Any] = {}
-    unpinned_count = 0
-    q = q.strip()
-
-    if channel_id:
-        cursor.execute("SELECT * FROM channels WHERE id = ?", (channel_id,))
-        active_channel = cursor.fetchone()
-        unpinned_count = cursor.execute(
-            """
-            SELECT COUNT(*) FROM videos
-            WHERE channel_id = ? AND status = 'completed' AND is_pinned = 0
-            """,
-            (channel_id,),
-        ).fetchone()[0]
-
-        where = "WHERE channel_id = ? AND status = 'completed'"
-        params: list[Any] = [channel_id]
-        if q:
-            where += " AND title LIKE ? ESCAPE '\\'"
-            params.append(_like_pattern(q))
-        total = cursor.execute(f"SELECT COUNT(*) FROM videos {where}", params).fetchone()[0]
-        pages = max(1, -(-total // BROWSER_PAGE_SIZE))
-        page = min(max(page, 1), pages)
-        cursor.execute(
+):
+    """Library browser: the channel grid, or one channel's searchable, paged videos."""
+    channel = conn.execute("SELECT * FROM channels WHERE id = ?", (channel_id,)).fetchone()
+    if not channel:
+        clause, params = _library_clause(lib)
+        rows = conn.execute(
             f"""
-            SELECT * FROM videos {where}
-            ORDER BY published_at DESC, created_at DESC
-            LIMIT ? OFFSET ?
+            SELECT c.*, COUNT(v.id) AS video_count, COALESCE(SUM(v.file_size), 0) AS total_size
+            FROM channels c
+            LEFT JOIN videos v ON v.channel_id = c.id AND v.status = 'completed'
+            WHERE 1 {clause}
+            GROUP BY c.id ORDER BY c.name
             """,
-            [*params, BROWSER_PAGE_SIZE, (page - 1) * BROWSER_PAGE_SIZE],
+            params,
         )
-        videos = [dict(r) for r in cursor.fetchall()]
+        channels = [{**row, "has_poster": channel_poster_path(row) is not None} for row in rows]
+        return _render(request, "browser.html", lib, active_page="browser", channels=channels)
 
-        def page_url(number: int) -> str:
-            query: dict[str, Any] = {"channel_id": channel_id}
-            if lib and lib != "all":
-                query["lib"] = lib
-            if q:
-                query["q"] = q
-            if number > 1:
-                query["page"] = number
-            return f"/browser?{urlencode(query)}"
+    q = q.strip()
+    where = "channel_id = ? AND status = 'completed'"
+    params = [channel_id]
+    unpinned_count = conn.execute(
+        f"SELECT COUNT(*) FROM videos WHERE {where} AND is_pinned = 0", params
+    ).fetchone()[0]
+    if q:
+        # The term's own LIKE wildcards are escaped
+        where += " AND title LIKE ? ESCAPE '\\'"
+        params.append("%" + re.sub(r"([\\%_])", r"\\\1", q) + "%")
+    total = conn.execute(f"SELECT COUNT(*) FROM videos WHERE {where}", params).fetchone()[0]
+    pages = max(1, -(-total // BROWSER_PAGE_SIZE))
+    page = min(max(page, 1), pages)
+    videos = conn.execute(
+        f"""
+        SELECT * FROM videos WHERE {where}
+        ORDER BY published_at DESC, created_at DESC LIMIT ? OFFSET ?
+        """,
+        [*params, BROWSER_PAGE_SIZE, (page - 1) * BROWSER_PAGE_SIZE],
+    ).fetchall()
 
-        pagination = {
+    def page_url(number: int) -> str:
+        query = {"channel_id": channel_id, "lib": lib if lib != "all" else None, "q": q}
+        query["page"] = number if number > 1 else None
+        return f"/browser?{urlencode({k: v for k, v in query.items() if v})}"
+
+    return _render(
+        request,
+        "browser.html",
+        lib,
+        active_page="browser",
+        active_channel=channel,
+        videos=videos,
+        q=q,
+        unpinned_count=unpinned_count,
+        pagination={
             "page": page,
             "pages": pages,
             "total": total,
             "prev_url": page_url(page - 1) if page > 1 else None,
             "next_url": page_url(page + 1) if page < pages else None,
-        }
-    else:
-        # Channel grid with count and total size of completed videos
-        query = """
-            SELECT c.*, COUNT(v.id) AS video_count, COALESCE(SUM(v.file_size), 0) AS total_size
-            FROM channels c
-            LEFT JOIN videos v ON v.channel_id = c.id AND v.status = 'completed'
-        """
-        params = []
-        if lib and lib != "all":
-            query += " WHERE c.library = ?"
-            params.append(lib)
-        query += " GROUP BY c.id ORDER BY c.name ASC"
-        cursor.execute(query, params)
-        channels = [dict(r) for r in cursor.fetchall()]
-        for ch in channels:
-            ch["has_poster"] = channel_poster_path(ch) is not None
-
-    return templates.TemplateResponse(
-        request=request,
-        name="browser.html",
-        context={
-            "active_page": "browser",
-            "current_lib": lib or "all",
-            "active_channel": dict(active_channel) if active_channel else None,
-            "videos": videos,
-            "channels": channels,
-            "q": q,
-            "pagination": pagination,
-            "unpinned_count": unpinned_count,
         },
     )
 
 
-@router.get("/subscriptions", response_class=HTMLResponse)
-async def view_subscriptions(
-    request: Request,
-    lib: str | None = None,
-    conn=Depends(get_conn),
-) -> HTMLResponse:
-    """Channel subscriptions and queue management view."""
-    cursor = conn.cursor()
-    query = """
+@router.get("/subscriptions")
+async def view_subscriptions(request: Request, lib: str | None = None, conn=Depends(get_conn)):
+    clause, params = _library_clause(lib)
+    channels = conn.execute(
+        f"""
         SELECT c.*, COUNT(v.id) AS video_count
         FROM channels c
         LEFT JOIN videos v ON v.channel_id = c.id AND v.status = 'completed'
-        WHERE c.auto_download = 1
-    """
-    params = []
-    if lib and lib != "all":
-        query += " AND c.library = ?"
-        params.append(lib)
-    query += " GROUP BY c.id ORDER BY c.name ASC"
-    cursor.execute(query, params)
-
-    channels = [dict(r) for r in cursor.fetchall()]
-
-    return templates.TemplateResponse(
-        request=request,
-        name="subscriptions.html",
-        context={
-            "active_page": "subscriptions",
-            "current_lib": lib or "all",
-            "channels": channels,
-        },
+        WHERE c.auto_download = 1 {clause}
+        GROUP BY c.id ORDER BY c.name
+        """,
+        params,
+    ).fetchall()
+    return _render(
+        request, "subscriptions.html", lib, active_page="subscriptions", channels=channels
     )
 
 
-@router.get("/settings", response_class=HTMLResponse)
-async def view_settings(request: Request, lib: str | None = None) -> HTMLResponse:
+@router.get("/settings")
+async def view_settings(request: Request, lib: str | None = None):
     """Settings page; every setting is available to the template under its key."""
-    return templates.TemplateResponse(
-        request=request,
-        name="settings.html",
-        context={
-            **settings.all_settings(),
-            "active_page": "settings",
-            "current_lib": lib or "all",
-            "cookies_saved": config.cookies_path.is_file(),
-            "cookies_valid": downloader.cookies_file_valid(),
-            "cookies_path": str(config.cookies_path),
-            "media_dir": str(config.media_dir),
-            "database_path": str(config.database_path),
-            "libraries": settings.get_libraries(),
-            "env_libraries_active": bool(config.libraries),
-        },
+    return _render(
+        request,
+        "settings.html",
+        lib,
+        **settings.all_settings(),
+        active_page="settings",
+        cookies_saved=config.cookies_path.is_file(),
+        cookies_valid=downloader.cookies_file_valid(),
+        cookies_path=str(config.cookies_path),
+        media_dir=str(config.media_dir),
+        database_path=str(config.database_path),
+        libraries=settings.get_libraries(),
+        env_libraries_active=bool(config.libraries),
     )

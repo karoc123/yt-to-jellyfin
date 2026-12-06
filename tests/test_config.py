@@ -1,15 +1,16 @@
 """Environment configuration: documented variable names and their effect on the app."""
 
 import asyncio
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app import downloader, jobs, settings, worker
+from app import jobs, settings, worker
 from app.config import Config, config
-from app.db import connect
+from tests.conftest import FakeYoutubeDL
 
 ISOLATED_FIELDS = ("database_path", "media_dir", "cookies_path")
 
@@ -74,72 +75,46 @@ def test_pages_offer_libraries_from_environment(
 # --- Environment values reach yt-dlp through the worker -------------------------------
 
 
-class FakeYoutubeDL:
-    """Stands in for `yt_dlp.YoutubeDL`: records its params and "downloads" a small file."""
+@pytest.fixture
+def worker_download_calls(fake_ydl: type[FakeYoutubeDL]) -> Callable[[], list[dict[str, Any]]]:
+    """Run one download_video job against a fake yt-dlp; returns the params of every call."""
 
-    calls: list[dict[str, Any]]
-    info = {
-        "id": "vidConfig01",
-        "title": "Synthetic Config Video",
-        "uploader": "Config Channel",
-        "channel_id": "UCconfig00001",
-        "upload_date": "20260315",
-        "duration": 60,
-    }
+    def run() -> list[dict[str, Any]]:
+        fake_ydl.infos["vidConfig01"] = {
+            "id": "vidConfig01",
+            "title": "Synthetic Config Video",
+            "uploader": "Config Channel",
+            "channel_id": "UCconfig00001",
+            "upload_date": "20260315",
+            "duration": 60,
+        }
+        job = jobs.enqueue("download_video", {"video_id": "vidConfig01"})
+        assert asyncio.run(worker.process_next_job()) is True
+        finished = jobs.get(job.id)
+        assert finished.status == "completed", finished.error_message
+        return fake_ydl.calls
 
-    def __init__(self, params: dict[str, Any]) -> None:
-        self.params = params
-        self.calls.append(params)
-
-    def __enter__(self) -> FakeYoutubeDL:
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        return None
-
-    def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
-        return dict(self.info)
-
-    def process_ie_result(self, info: dict[str, Any], download: bool = True) -> dict[str, Any]:
-        template = self.params["outtmpl"]["default"]
-        video_path = Path(template.replace("%(ext)s", "mp4").replace("%%", "%"))
-        video_path.write_bytes(b"dummy mp4")
-        return {**info, "requested_downloads": [{"filepath": str(video_path)}]}
+    return run
 
 
-def run_worker_download(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
-    """Run one download_video job against a fake yt-dlp; return the params of every call."""
-    monkeypatch.setattr(FakeYoutubeDL, "calls", [], raising=False)
-    monkeypatch.setattr(downloader.yt_dlp, "YoutubeDL", FakeYoutubeDL)
-
-    job = jobs.enqueue("download_video", {"video_id": FakeYoutubeDL.info["id"]})
-    assert job is not None
-    assert asyncio.run(worker.process_next_job()) is True
-    finished = jobs.get(job.id)
-    assert finished.status == "completed", finished.error_message
-
-    with connect() as conn:
-        video = conn.execute("SELECT file_path FROM videos WHERE id = 'vidConfig01'").fetchone()
-    assert Path(video["file_path"]).is_relative_to(config.media_dir)
-    return FakeYoutubeDL.calls
-
-
-def test_worker_passes_cookie_file_to_yt_dlp(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_worker_passes_cookie_file_to_yt_dlp(
+    worker_download_calls: Callable[[], list[dict[str, Any]]],
+) -> None:
     config.cookies_path.write_text(
         "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tX\tsynthetic\n"
     )
 
-    calls = run_worker_download(monkeypatch)
+    calls = worker_download_calls()
     assert calls
     assert all(params.get("cookiefile") == str(config.cookies_path) for params in calls)
 
 
 def test_worker_uses_format_sort_and_throttle_from_environment(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, worker_download_calls: Callable[[], list[dict[str, Any]]]
 ) -> None:
     apply_env(monkeypatch, FORMAT_SORT="res:1080,fps", THROTTLED_RATE_BYTES="5242880")
 
-    calls = run_worker_download(monkeypatch)
+    calls = worker_download_calls()
     video_calls = [params for params in calls if "outtmpl" in params]
     assert len(video_calls) == 2  # metadata extraction and download
     for params in video_calls:

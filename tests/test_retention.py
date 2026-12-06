@@ -8,17 +8,8 @@ import pytest
 from app import retention, settings
 from app.config import config
 from app.db import connect, utc_str
-
-
-def add_channel(channel_id: str, **rules: int) -> None:
-    with connect() as conn:
-        conn.execute(
-            """
-            INSERT INTO channels (id, name, url, folder_name, retention_days, retention_count)
-            VALUES (?, 'Synthetic Channel', 'https://youtube.com/@synthetic', 'Synthetic', ?, ?)
-            """,
-            (channel_id, rules.get("retention_days"), rules.get("retention_count")),
-        )
+from tests import helpers
+from tests.helpers import add_channel
 
 
 def add_video(
@@ -28,14 +19,13 @@ def add_video(
     file_path: Path | None = None,
     pinned: bool = False,
 ) -> None:
-    with connect() as conn:
-        conn.execute(
-            """
-            INSERT INTO videos (id, channel_id, title, published_at, file_path, is_pinned)
-            VALUES (?, ?, 'Synthetic Video', ?, ?, ?)
-            """,
-            (video_id, channel_id, published_at, str(file_path) if file_path else None, pinned),
-        )
+    helpers.add_video(
+        video_id,
+        channel_id=channel_id,
+        published_at=published_at,
+        file_path=str(file_path) if file_path else None,
+        is_pinned=pinned,
+    )
 
 
 def completed_ids(channel_id: str) -> list[str]:

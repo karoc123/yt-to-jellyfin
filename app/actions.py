@@ -107,25 +107,28 @@ async def create_download_job(
 
 
 @router.post("/jobs/{job_id}/{action}")
-async def retry_or_cancel_job(
+async def change_job(
     job_id: str,
     action: str,
     lib: str | None = Form(None),
     hx_request: str | None = Header(None),
 ) -> RedirectResponse:
-    """Retry a failed/cancelled job or cancel a pending one (running jobs: 409 / flash)."""
-    if action not in ("retry", "cancel"):
+    """Retry or remove a failed/cancelled job, or cancel a pending one (otherwise 409 / flash)."""
+    handlers = {"retry": jobs.retry, "cancel": jobs.cancel, "remove": jobs.remove}
+    if action not in handlers:
         raise HTTPException(status_code=404)
-    done = jobs.retry(job_id) if action == "retry" else jobs.cancel(job_id)
+    done = handlers[action](job_id)
     if hx_request:
         if not done:
-            raise HTTPException(status_code=409, detail=f"Job cannot be {action}ed in its state")
+            raise HTTPException(status_code=409, detail=f"Job cannot {action} in its state")
         return redirect_to("/partials/queue", lib)
     messages = {
         ("retry", True): "job_retried",
         ("retry", False): "job_not_retryable",
         ("cancel", True): "job_cancelled",
         ("cancel", False): "job_not_cancellable",
+        ("remove", True): "job_removed",
+        ("remove", False): "job_not_removable",
     }
     return redirect_to("/", lib, msg=messages[action, bool(done)])
 

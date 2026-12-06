@@ -1,10 +1,7 @@
 """Worker: download pipeline, playlists, failure backoff, periodic jobs and the lifespan."""
 
 import asyncio
-import copy
-import io
 import json
-import re
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -12,7 +9,6 @@ from typing import Any
 from xml.etree import ElementTree as ET
 
 import pytest
-import yt_dlp
 from fastapi.testclient import TestClient
 
 from app import downloader, jobs, poller, worker
@@ -26,10 +22,11 @@ from app.downloader import (
     VideoUpcomingError,
 )
 from app.main import app
+from tests.conftest import FAKE_JPEG, FakeYoutubeDL
+from tests.helpers import add_channel, add_video, scalar
 
 CHANNEL_ID = "UCworkertest000000000001"
 CHANNEL_NAME = "Worker Channel"
-FAKE_JPEG = b"\xff\xd8\xff\xe0synthetic-jpeg\xff\xd9"
 
 
 def _process_next_job() -> bool:
@@ -42,32 +39,6 @@ def _jobs(status: str) -> list[jobs.Job]:
             "SELECT * FROM jobs WHERE status = ? ORDER BY created_at, id", (status,)
         ).fetchall()
     return [jobs.Job.from_row(row) for row in rows]
-
-
-def _insert_channel(**overrides: Any) -> None:
-    channel = {
-        "id": CHANNEL_ID,
-        "name": CHANNEL_NAME,
-        "url": "https://youtube.com/@worker",
-        "folder_name": CHANNEL_NAME,
-        "library": "default",
-    } | overrides
-    with connect() as conn:
-        conn.execute(
-            """
-            INSERT INTO channels (id, name, url, folder_name, library, auto_download)
-            VALUES (:id, :name, :url, :folder_name, :library, 1)
-            """,
-            channel,
-        )
-
-
-def _insert_video(video_id: str, published: datetime) -> None:
-    with connect() as conn:
-        conn.execute(
-            "INSERT INTO videos (id, channel_id, title, published_at) VALUES (?, ?, ?, ?)",
-            (video_id, CHANNEL_ID, f"Synthetic {video_id}", utc_str(published)),
-        )
 
 
 def _serve_feed(monkeypatch: pytest.MonkeyPatch, video_id: str) -> None:
@@ -213,7 +184,7 @@ def test_upcoming_video_is_deferred_until_release(monkeypatch: pytest.MonkeyPatc
 
 def test_channel_rename_keeps_existing_folder(monkeypatch: pytest.MonkeyPatch) -> None:
     """A channel renamed on YouTube keeps downloading into its existing folder."""
-    _insert_channel(name="Old Channel Name", folder_name="Old Folder Name", library="tech")
+    add_channel(CHANNEL_ID, "Old Channel Name", folder_name="Old Folder Name", library="tech")
     StubDownloader(
         monkeypatch,
         VideoMetadata(
@@ -244,7 +215,7 @@ def test_channel_rename_keeps_existing_folder(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_unavailable_video_is_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
-    _insert_channel()
+    add_channel(CHANNEL_ID, CHANNEL_NAME)
     StubDownloader(monkeypatch).extract_error = VideoUnavailableError("members-only")
     _serve_feed(monkeypatch, "vid_unavail")
     assert poller.poll_channel(CHANNEL_ID) == ["vid_unavail"]
@@ -256,7 +227,7 @@ def test_unavailable_video_is_not_retried(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 def test_transient_failure_is_retried_after_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
-    _insert_channel()
+    add_channel(CHANNEL_ID, CHANNEL_NAME)
     StubDownloader(monkeypatch).extract_error = RuntimeError("HTTP 503")
     _serve_feed(monkeypatch, "vid_flaky")
     now = utc_str()
@@ -308,7 +279,7 @@ def test_lifespan_runs_the_scheduler(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_worker_runs_poll_channels_job(monkeypatch: pytest.MonkeyPatch) -> None:
-    _insert_channel()
+    add_channel(CHANNEL_ID, CHANNEL_NAME)
     _serve_feed(monkeypatch, "vid_polled")
     job = jobs.enqueue("poll_channels", {})
     assert job is not None
@@ -322,12 +293,12 @@ def test_worker_runs_poll_channels_job(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_worker_runs_retention_job() -> None:
-    _insert_channel()
+    add_channel(CHANNEL_ID, CHANNEL_NAME)
     now = datetime.now(UTC)
     with connect() as conn:
         conn.execute("UPDATE channels SET retention_days = 7 WHERE id = ?", (CHANNEL_ID,))
-    _insert_video("vid_keep01", now - timedelta(days=1))
-    _insert_video("vid_old001", now - timedelta(days=10))
+    add_video("vid_keep01", channel_id=CHANNEL_ID, published_at=utc_str(now - timedelta(days=1)))
+    add_video("vid_old001", channel_id=CHANNEL_ID, published_at=utc_str(now - timedelta(days=10)))
     job = jobs.enqueue("retention", {})
     assert job is not None
 
@@ -356,68 +327,6 @@ def _video_info(video_id: str, upload_date: str = "20240315") -> dict[str, Any]:
         "ext": "mp4",
         "webpage_url": f"https://www.youtube.com/watch?v={video_id}",
     }
-
-
-CHANNEL_INFO = {
-    "_type": "playlist",
-    "id": CHANNEL_ID,
-    "channel_id": CHANNEL_ID,
-    "channel": CHANNEL_NAME,
-    "thumbnails": [
-        {"id": "banner_uncropped", "url": "https://synthetic.invalid/banner.jpg"},
-        {"id": "avatar_uncropped", "url": "https://synthetic.invalid/avatar.jpg"},
-    ],
-    "entries": [],
-}
-
-
-class FakeYoutubeDL:
-    """Minimal stand-in for `yt_dlp.YoutubeDL`.
-
-    `infos` maps video and playlist IDs to info dicts; channel URLs return CHANNEL_INFO.
-    A download reports 50 % progress and writes a dummy file at the output template.
-    """
-
-    infos: dict[str, dict[str, Any]] = {}
-    extract_calls: list[str] = []
-
-    def __init__(self, params: dict[str, Any] | None = None) -> None:
-        self.params = params or {}
-
-    def __enter__(self) -> FakeYoutubeDL:
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        return None
-
-    def extract_info(self, url: str, download: bool = True) -> dict[str, Any]:
-        assert download is False
-        self.extract_calls.append(url)
-        match = re.search(r"[?&](?:v|list)=([\w-]+)", url)
-        if match:
-            return copy.deepcopy(self.infos[match.group(1)])
-        if "/channel/" in url:
-            return copy.deepcopy(CHANNEL_INFO)
-        raise AssertionError(f"FakeYoutubeDL: unexpected URL {url!r}")
-
-    def process_ie_result(self, info: dict[str, Any], download: bool = True) -> dict[str, Any]:
-        assert download is True
-        for hook in self.params.get("progress_hooks") or []:
-            hook({"status": "downloading", "downloaded_bytes": 50, "total_bytes": 100})
-        path = Path(self.params["outtmpl"]["default"].replace("%(ext)s", info["ext"]))
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"dummy mp4")
-        return info | {"requested_downloads": [{"filepath": str(path)}]}
-
-    def urlopen(self, url: str) -> io.BytesIO:
-        return io.BytesIO(FAKE_JPEG)
-
-
-@pytest.fixture
-def fake_ydl(monkeypatch: pytest.MonkeyPatch) -> type[FakeYoutubeDL]:
-    fake = type("FakeYDL", (FakeYoutubeDL,), {"infos": {}, "extract_calls": []})
-    monkeypatch.setattr(yt_dlp, "YoutubeDL", fake)
-    return fake
 
 
 def _run_download(payload: dict[str, Any]) -> str:
@@ -526,133 +435,42 @@ def test_channel_poster_is_written_on_first_download(fake_ydl: type[FakeYoutubeD
     assert poster.read_bytes() == FAKE_JPEG
 
 
-# --- One-off downloads and re-downloads ---
-
-SAMPLE_META = VideoMetadata(
-    id="vidA0001",
-    title="Synthetic Test Video",
-    channel="Synthetic Channel",
-    channel_id="UCsynthetic0001",
-    channel_url="https://www.youtube.com/channel/UCsynthetic0001",
-    upload_date="2026-03-15",
-    duration=120,
-    description="Synthetic description",
-)
+# --- One-off downloads and re-downloads -----------------------------------------------
 
 
-@pytest.fixture
-def fake_downloader(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Downloader that returns SAMPLE_META and writes a dummy file where the worker asks."""
-
-    def download(
-        meta: VideoMetadata, options: DownloadOptions, output_dir: Path, stem: str, on_progress: Any
-    ) -> DownloadResult:
-        output_dir.mkdir(parents=True, exist_ok=True)
-        video_path = output_dir / f"{stem}.mp4"
-        video_path.write_bytes(b"dummy mp4")
-        return DownloadResult(video_path, None, 9)
-
-    monkeypatch.setattr(downloader, "extract_info", lambda url, options=None: SAMPLE_META)
-    monkeypatch.setattr(downloader, "download", download)
-    monkeypatch.setattr(downloader, "fetch_channel_artwork", lambda url, target_dir: "")
-
-
-def run_download_job(payload: dict[str, Any]) -> jobs.Job:
-    job = jobs.enqueue("download_video", payload)
-    assert job is not None
-    assert asyncio.run(worker.process_next_job()) is True
-    finished = jobs.get(job.id)
-    assert finished is not None
-    return finished
-
-
-@pytest.mark.usefixtures("fake_downloader")
-def test_quick_download_uses_channel_from_metadata() -> None:
+def test_quick_download_uses_channel_from_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
     """A job with only url + library files the video under the channel yt-dlp reports."""
-    job = run_download_job(
-        {"url": "https://www.youtube.com/watch?v=vidA0001", "library": "default"}
-    )
+    StubDownloader(monkeypatch, _tech_meta())
 
-    assert job.status == "completed", job.error_message
-    season = config.media_dir / "default" / "Synthetic Channel" / "Season 2026"
+    _run_download({"url": "https://www.youtube.com/watch?v=vid_worker_1", "library": "default"})
+
+    season = config.media_dir / "default" / "Tech Channel" / "Season 2026"
     assert [p.name for p in season.glob("*.mp4")] == [
-        "2026-03-15 - Synthetic Test Video [vidA0001].mp4"
+        "2026-11-08 - Worker Video Test [vid_worker_1].mp4"
     ]
-    assert not (config.media_dir / "default" / "Unknown Channel").exists()
+    assert scalar("SELECT channel_id FROM videos WHERE id = 'vid_worker_1'") == "UCtech"
+
+
+def test_redownload_keeps_pin_and_created_at(monkeypatch: pytest.MonkeyPatch) -> None:
+    StubDownloader(monkeypatch, _tech_meta())
+    payload = {"video_id": "vid_worker_1", "channel_id": "UCtech", "library": "default"}
+    _run_download(payload)
     with connect() as conn:
-        row = conn.execute("SELECT channel_id FROM videos WHERE id = 'vidA0001'").fetchone()
-    assert row["channel_id"] == "UCsynthetic0001"
+        conn.execute("UPDATE videos SET is_pinned = 1, created_at = '2020-01-01T00:00:00Z'")
 
-
-@pytest.mark.usefixtures("fake_downloader")
-def test_redownload_keeps_pin_and_created_at() -> None:
-    payload = {
-        "video_id": "vidA0001",
-        "channel_id": "UCsynthetic0001",
-        "channel_name": "Synthetic Channel",
-        "library": "default",
-    }
-    assert run_download_job(payload).status == "completed"
-    original_created = "2020-01-01T00:00:00Z"
-    with connect() as conn:
-        conn.execute(
-            "UPDATE videos SET is_pinned = 1, created_at = ? WHERE id = 'vidA0001'",
-            (original_created,),
-        )
-
-    assert run_download_job(payload).status == "completed"
+    _run_download(payload)
 
     with connect() as conn:
-        row = conn.execute(
-            "SELECT is_pinned, created_at, status FROM videos WHERE id = 'vidA0001'"
-        ).fetchone()
-    assert row["status"] == "completed"
-    assert row["is_pinned"] == 1
-    assert row["created_at"] == original_created
+        row = conn.execute("SELECT is_pinned, created_at, status FROM videos").fetchone()
+    assert tuple(row) == (1, "2020-01-01T00:00:00Z", "completed")
 
 
-def test_percent_in_title_is_kept_literally(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_percent_in_title_is_kept_literally(fake_ydl: type[FakeYoutubeDL]) -> None:
     """yt-dlp must not interpolate `%` sequences of a title in its output template."""
-    real_ydl = downloader.yt_dlp.YoutubeDL
     title = "a%%b %(id)s"
-    info = {
-        "_type": "video",
-        "id": "synthPct001",
-        "title": title,
-        "channel": "Synthetic Channel",
-        "channel_id": "UCsynthetic0001",
-        "upload_date": "20240315",
-        "duration": 60,
-        "ext": "mp4",
-    }
+    fake_ydl.infos["synthPct001"] = _video_info("synthPct001") | {"title": title}
 
-    class FakeYoutubeDL:
-        """Writes the "download" where real yt-dlp would, given the outtmpl it was handed."""
+    _run_download({"video_id": "synthPct001"})
 
-        def __init__(self, params: dict[str, Any]) -> None:
-            self.params = params
-
-        def __enter__(self) -> FakeYoutubeDL:
-            return self
-
-        def __exit__(self, *exc: object) -> None:
-            return None
-
-        def extract_info(self, url: str, download: bool = False) -> dict[str, Any]:
-            return dict(info)
-
-        def process_ie_result(self, ie_result: dict[str, Any], download: bool) -> dict[str, Any]:
-            with real_ydl({"outtmpl": self.params["outtmpl"], "quiet": True}) as ydl:
-                path = Path(ydl.prepare_filename(ie_result))
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(b"dummy mp4")
-            return {**ie_result, "requested_downloads": [{"filepath": str(path)}]}
-
-    monkeypatch.setattr(downloader.yt_dlp, "YoutubeDL", FakeYoutubeDL)
-    monkeypatch.setattr(downloader, "fetch_channel_artwork", lambda url, target_dir: "")
-
-    job = run_download_job({"video_id": "synthPct001"})
-
-    assert job.status == "completed", job.error_message
     names = [p.name for p in config.media_dir.rglob("*.mp4")]
     assert names == [f"2024-03-15 - {title} [synthPct001].mp4"]

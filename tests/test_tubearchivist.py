@@ -15,7 +15,7 @@ import pytest
 from app import tubearchivist
 from app.config import config
 from app.db import connect
-from app.tubearchivist import TubeArchivistMigrator
+from app.tubearchivist import TubeArchivist, migrate, scan
 
 CHANNEL_ID = "UCsynthE0000000000000001"
 CHANNEL_NAME = "Synth E Channel"
@@ -136,7 +136,7 @@ def assert_video_migrated(library: str = "default", thumbnail: bool = False) -> 
 
 
 def test_scan_reads_info_json_and_leaves_other_videos_unidentified(info_json_source: Path) -> None:
-    candidates = {c.video_id: c for c in TubeArchivistMigrator(info_json_source).scan_source()}
+    candidates = {c.video_id: c for c in scan(info_json_source)}
     assert set(candidates) == {VIDEO_ID, ORPHAN_ID}
 
     video = candidates[VIDEO_ID]
@@ -153,7 +153,7 @@ def test_scan_reads_info_json_and_leaves_other_videos_unidentified(info_json_sou
 
 
 def test_copy_mode_builds_jellyfin_layout_and_catalog(info_json_source: Path) -> None:
-    result = TubeArchivistMigrator(info_json_source, library="dokus", mode="copy").migrate()
+    result = migrate(info_json_source, library="dokus", mode="copy")
 
     assert result.scanned_count == 2
     assert result.migrated_count == 1
@@ -169,7 +169,7 @@ def test_copy_mode_builds_jellyfin_layout_and_catalog(info_json_source: Path) ->
 
 def test_video_without_metadata_is_skipped_and_reported(bare_source: Path) -> None:
     """Never migrate as `<channel_id>/Season <mtime-year>/<date> - <id> [<id>].mp4`."""
-    result = TubeArchivistMigrator(bare_source, mode="copy").migrate()
+    result = migrate(bare_source, mode="copy")
 
     assert result.migrated_count == 0
     assert result.skipped_count == 1
@@ -181,7 +181,7 @@ def test_video_without_metadata_is_skipped_and_reported(bare_source: Path) -> No
 
 
 def test_dry_run_writes_no_files_and_no_catalog_entries(info_json_source: Path) -> None:
-    result = TubeArchivistMigrator(info_json_source, mode="copy", dry_run=True).migrate()
+    result = migrate(info_json_source, mode="copy", dry_run=True)
 
     assert result.scanned_count == 2
     assert result.migrated_count == 1
@@ -193,14 +193,14 @@ def test_dry_run_writes_no_files_and_no_catalog_entries(info_json_source: Path) 
 
 
 def test_move_mode_removes_the_source_file(info_json_source: Path) -> None:
-    TubeArchivistMigrator(info_json_source, mode="move").migrate()
+    migrate(info_json_source, mode="move")
 
     assert not (info_json_source / CHANNEL_ID / f"{VIDEO_ID}.mp4").exists()
     assert_video_migrated(thumbnail=True)
 
 
 def test_auto_subscribe_discovered_subscribes_the_channel(info_json_source: Path) -> None:
-    TubeArchivistMigrator(info_json_source, auto_subscribe_discovered=True).migrate()
+    migrate(info_json_source, auto_subscribe=True)
 
     with connect() as conn:
         row = conn.execute("SELECT auto_download FROM channels WHERE id = ?", (CHANNEL_ID,))
@@ -216,9 +216,7 @@ def test_auto_subscribe_discovered_subscribes_the_channel(info_json_source: Path
 def test_metadata_comes_from_tubearchivist_api_without_info_json(
     bare_source: Path, ta_api: list[httpx.Request]
 ) -> None:
-    result = TubeArchivistMigrator(
-        bare_source, mode="copy", ta_url=TA_URL, ta_token=TA_TOKEN
-    ).migrate()
+    result = migrate(bare_source, mode="copy", ta=TubeArchivist(TA_URL, TA_TOKEN))
 
     assert result.migrated_count == 1, result.errors
     assert result.failed_count == 0

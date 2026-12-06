@@ -152,7 +152,6 @@ def apply_retention_all() -> dict[str, list[str]]:
 @dataclass
 class ReconcileResult:
     skipped: bool = False
-    reason: str = ""
     tombstoned: list[str] = field(default_factory=list)
     nfo_rewritten: list[str] = field(default_factory=list)
     orphans: list[Path] = field(default_factory=list)
@@ -172,7 +171,7 @@ def reconcile() -> ReconcileResult:
     root = config.media_dir
     if not root.is_dir() or not any(root.iterdir()):
         logger.warning("Reconcile skipped: media folder %s is missing or empty", root)
-        return ReconcileResult(skipped=True, reason="media folder missing or empty")
+        return ReconcileResult(skipped=True)
 
     with connect() as conn:
         rows = conn.execute(
@@ -193,7 +192,7 @@ def reconcile() -> ReconcileResult:
             len(rows),
             root,
         )
-        return ReconcileResult(skipped=True, reason="too many videos missing")
+        return ReconcileResult(skipped=True)
 
     result = ReconcileResult()
     for row in missing:

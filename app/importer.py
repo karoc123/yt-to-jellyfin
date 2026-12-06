@@ -4,7 +4,9 @@ import html
 import json
 import logging
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import Any
 
 import defusedxml.ElementTree as DefusedET
 import httpx
@@ -89,21 +91,25 @@ def parse_subscriptions(content: bytes) -> list[SubscribedChannel]:
     return parse_json(content) if content.lstrip()[:1] in (b"{", b"[") else parse_opml(content)
 
 
-def fetch_from_tubearchivist_api(base_url: str, api_token: str) -> list[SubscribedChannel]:
-    """Fetch all subscribed channels from TubeArchivist; raises on any HTTP error."""
-    channels: list[SubscribedChannel] = []
+def tubearchivist_items(base_url: str, api_token: str, path: str) -> Iterator[Any]:
+    """Every item of a paginated TubeArchivist list endpoint; raises on any HTTP error."""
     headers = {"Authorization": f"Token {api_token.strip()}"}
-    with httpx.Client(timeout=20.0, headers=headers) as client:
+    with httpx.Client(timeout=30.0, headers=headers) as client:
         page = 1
         while True:
-            resp = client.get(f"{base_url.rstrip('/')}/api/channel/", params={"page": page})
+            resp = client.get(f"{base_url.rstrip('/')}{path}", params={"page": page})
             resp.raise_for_status()
             data = resp.json()
             items = data.get("data") or []
-            channels += _from_items(items)
-            if not items or page >= data.get("paginate", {}).get("last_page", 1):
-                return channels
+            yield from items
+            if not items or page >= int((data.get("paginate") or {}).get("last_page") or 1):
+                return
             page += 1
+
+
+def fetch_from_tubearchivist_api(base_url: str, api_token: str) -> list[SubscribedChannel]:
+    """All subscribed channels of a TubeArchivist instance."""
+    return _from_items(list(tubearchivist_items(base_url, api_token, "/api/channel/")))
 
 
 def import_channels(channels: list[SubscribedChannel], library: str = "default") -> int:

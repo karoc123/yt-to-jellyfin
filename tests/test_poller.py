@@ -7,6 +7,7 @@ import pytest
 
 from app import jobs, poller, retention
 from app.db import connect, utc_str
+from tests.helpers import add_channel, add_video
 
 CHANNEL_ID = "UCpollertest0001"
 FEED_HEADER = """<?xml version="1.0" encoding="UTF-8"?>
@@ -38,20 +39,12 @@ def _insert_video(video_id: str, published: datetime, video_path: Path | None = 
     if video_path:
         video_path.parent.mkdir(parents=True, exist_ok=True)
         video_path.write_bytes(b"dummy mp4")
-    with connect() as conn:
-        conn.execute(
-            """
-            INSERT INTO videos (id, channel_id, title, published_at, file_path)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (
-                video_id,
-                CHANNEL_ID,
-                f"Synthetic {video_id}",
-                utc_str(published),
-                str(video_path) if video_path else None,
-            ),
-        )
+    add_video(
+        video_id,
+        channel_id=CHANNEL_ID,
+        published_at=utc_str(published),
+        file_path=str(video_path) if video_path else None,
+    )
 
 
 def _set_channel(**columns: object) -> None:
@@ -69,14 +62,7 @@ def _video_statuses() -> dict[str, str]:
 
 @pytest.fixture(autouse=True)
 def channel() -> None:
-    with connect() as conn:
-        conn.execute(
-            """
-            INSERT INTO channels (id, name, url, folder_name, library, auto_download)
-            VALUES (?, 'Poller Channel', 'https://youtube.com/@poller', 'Poller Channel', 'kids', 1)
-            """,
-            (CHANNEL_ID,),
-        )
+    add_channel(CHANNEL_ID, "Poller Channel", library="kids")
 
 
 # --- Feed parsing ---------------------------------------------------------------------

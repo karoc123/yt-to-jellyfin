@@ -7,6 +7,14 @@
 {% set finished_jobs = jobs|rejectattr('status', 'in', ['pending', 'running'])|list %}
 {% set state_cls = {'running': 'run', 'pending': 'wait', 'completed': 'ok', 'failed': 'bad', 'cancelled': ''} %}
 
+{% macro job_button(job, action, label, cls) %}
+<form action="/api/jobs/{{ job.id }}/{{ action }}" method="POST"
+      hx-post="/api/jobs/{{ job.id }}/{{ action }}" hx-target="#queue" hx-swap="outerHTML">
+  {{ lib_input() }}
+  <button type="submit" class="{{ cls }}">{{ label }}</button>
+</form>
+{% endmacro %}
+
 {% macro job_row(job) %}
 {% set p = job.payload %}
 {% set thumb = p.thumbnail or p.thumbnail_url %}
@@ -32,19 +40,13 @@
     {% elif job.status == 'pending' and job.next_attempt_at %}
     <span class="state wait" title="Next check: {{ job.next_attempt_at }}"><i></i>Waiting for release</span>
     {% else %}
-    <span class="state {{ state_cls.get(job.status, '') }}"><i></i>{{ job_status_labels.get(job.status, job.status) }}</span>
+    <span class="state {{ state_cls.get(job.status, '') }}"><i></i>{{ job.status|capitalize }}</span>
     {% endif %}
-    {% if job.status in ('failed', 'cancelled', 'pending') %}
-    {% set job_action = 'cancel' if job.status == 'pending' else 'retry' %}
-    <form action="/api/jobs/{{ job.id }}/{{ job_action }}" method="POST"
-          hx-post="/api/jobs/{{ job.id }}/{{ job_action }}" hx-target="#queue" hx-swap="outerHTML">
-      {{ lib_input() }}
-      {% if job_action == 'retry' %}
-      <button type="submit" class="btn btn-sm">Retry</button>
-      {% else %}
-      <button type="submit" class="btn btn-ghost btn-sm">Cancel</button>
-      {% endif %}
-    </form>
+    {% if job.status == 'pending' %}
+    {{ job_button(job, 'cancel', 'Cancel', 'btn btn-ghost btn-sm') }}
+    {% elif job.status in ('failed', 'cancelled') %}
+    {{ job_button(job, 'retry', 'Retry', 'btn btn-sm') }}
+    {{ job_button(job, 'remove', 'Remove', 'btn btn-ghost btn-sm') }}
     {% endif %}
     {% if p.url %}
     <a href="{{ p.url }}" target="_blank" rel="noopener noreferrer" class="ib queue-link" aria-label="Open on YouTube" data-tooltip="Open on YouTube">{{ icon('ext') }}</a>

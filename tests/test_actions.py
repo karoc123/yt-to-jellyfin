@@ -190,6 +190,31 @@ def test_cancel_pending_job(client: TestClient) -> None:
     assert scalar("SELECT status FROM jobs WHERE id = 'job_cancel'") == "cancelled"
 
 
+def test_remove_failed_job_drops_it_and_the_video_retry(client: TestClient) -> None:
+    add_channel()
+    add_video("vidRemove01", status="failed", next_attempt_at="2026-01-02T00:00:00Z")
+    add_job("job_remove", {"video_id": "vidRemove01"}, status="failed", error_message="boom")
+
+    response = client.post("/api/jobs/job_remove/remove", follow_redirects=False)
+
+    assert response.status_code == 303
+    assert "msg=job_removed" in response.headers["location"]
+    assert scalar("SELECT COUNT(*) FROM jobs WHERE id = 'job_remove'") == 0
+    assert scalar("SELECT next_attempt_at FROM videos WHERE id = 'vidRemove01'") is None
+
+
+@pytest.mark.parametrize("status", ["pending", "running"])
+def test_remove_open_job_is_refused(client: TestClient, status: str) -> None:
+    add_job("job_open", status=status)
+
+    response = client.post(
+        "/api/jobs/job_open/remove", headers={"HX-Request": "true"}, follow_redirects=False
+    )
+
+    assert response.status_code == 409
+    assert scalar("SELECT status FROM jobs WHERE id = 'job_open'") == status
+
+
 # --- Videos ---------------------------------------------------------------------------
 
 

@@ -185,6 +185,28 @@ def cancel(job_id: str) -> bool:
     )
 
 
+def remove(job_id: str) -> bool:
+    """Delete a failed/cancelled job from the queue; False if it is in another state.
+
+    For a failed video download the video's automatic retry is dropped as well, so the
+    poller does not bring the dismissed download back.
+    """
+    with connect() as conn:
+        row = conn.execute(
+            """
+            DELETE FROM jobs WHERE id = ? AND status IN ('failed', 'cancelled')
+            RETURNING type, json_extract(payload, '$.video_id') AS video_id
+            """,
+            (job_id,),
+        ).fetchone()
+        if row and row["type"] == "download_video" and row["video_id"]:
+            conn.execute(
+                "UPDATE videos SET next_attempt_at = NULL WHERE id = ? AND status = 'failed'",
+                (row["video_id"],),
+            )
+    return row is not None
+
+
 def recover_crashed() -> int:
     """After a restart: reset jobs stuck in 'running' to 'pending'."""
     count = _update(
