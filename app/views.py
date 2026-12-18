@@ -48,10 +48,20 @@ def avatar_hue(name: str | None) -> int:
 # texts are rendered (never text from the URL), `{n}` is an integer.
 FLASH_MESSAGES = {
     "download_queued": ("status", "Download queued."),
+    "download_queued_single_from_mix": (
+        "status",
+        "Radio/Mix link detected — queued only the single video.",
+    ),
+    "radio_mix_rejected": (
+        "alert",
+        "YouTube Radio/Mix playlists cannot be downloaded as a full playlist.",
+    ),
     "job_retried": ("status", "Job retried."),
     "job_cancelled": ("status", "Job cancelled."),
+    "job_confirmed": ("status", "Playlist confirmed and queued."),
     "job_not_retryable": ("alert", "Only failed or cancelled jobs can be retried."),
     "job_not_cancellable": ("alert", "Running jobs cannot be cancelled."),
+    "job_not_confirmable": ("alert", "Only playlists awaiting confirmation can be confirmed."),
     "job_removed": ("status", "Job removed from the queue."),
     "job_not_removable": ("alert", "Only failed or cancelled jobs can be removed."),
     "video_pinned": ("status", "Video pinned and protected from retention."),
@@ -164,7 +174,11 @@ def _queue_context(conn: sqlite3.Connection, lib: str | None) -> dict[str, Any]:
     return {
         "jobs": jobs,
         "recent_videos": recent_videos,
-        "queue_active": any(job.status in ("pending", "running") for job in jobs),
+        "queue_active": any(
+            job.status == "running"
+            or (job.status == "pending" and not job.payload.get("needs_confirmation"))
+            for job in jobs
+        ),
     }
 
 

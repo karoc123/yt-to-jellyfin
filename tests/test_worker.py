@@ -407,6 +407,55 @@ def test_playlist_enqueues_one_job_per_video(fake_ydl: type[FakeYoutubeDL]) -> N
     assert not list(config.media_dir.rglob("*.mp4"))
 
 
+def test_large_playlist_requires_confirmation_before_fanout(
+    fake_ydl: type[FakeYoutubeDL], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(worker, "PLAYLIST_CONFIRM_LIMIT", 2)
+    ids = ["synthbig001", "synthbig002", "synthbig003"]
+    fake_ydl.infos["PLbig"] = {
+        "_type": "playlist",
+        "id": "PLbig",
+        "title": "Big Playlist",
+        "entries": [
+            {
+                "_type": "url",
+                "ie_key": "Youtube",
+                "id": video_id,
+                "url": f"https://www.youtube.com/watch?v={video_id}",
+                "title": f"Synthetic {video_id}",
+                "channel_id": CHANNEL_ID,
+                "channel": CHANNEL_NAME,
+            }
+            for video_id in ids
+        ],
+    }
+
+    queued = jobs.enqueue(
+        "download_video",
+        {"url": "https://www.youtube.com/playlist?list=PLbig", "library": "kids"},
+    )
+    assert queued is not None
+    assert _process_next_job() is True
+
+    job = jobs.get(queued.id)
+    assert job is not None
+    assert job.status == "pending"
+    assert job.next_attempt_at == worker.CONFIRM_DEFER_AT
+    assert job.payload["needs_confirmation"] is True
+    assert job.payload["playlist_count"] == 3
+    assert len(_jobs("pending")) == 1
+    assert _process_next_job() is False  # stays deferred until confirmed
+
+    assert jobs.confirm(queued.id) is True
+    assert _process_next_job() is True
+
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT payload FROM jobs WHERE status = 'pending' AND id != ?", (queued.id,)
+        ).fetchall()
+    assert sorted(json.loads(row["payload"])["video_id"] for row in rows) == ids
+
+
 def _episode_of(video_id: str) -> int:
     (nfo,) = config.media_dir.rglob(f"*[[]{video_id}[]].nfo")
     return int(ET.parse(nfo).getroot().findtext("episode"))

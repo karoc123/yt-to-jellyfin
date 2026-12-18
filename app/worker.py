@@ -29,6 +29,17 @@ PERIODIC_JOBS = {
 }
 # Payload keys a playlist job hands down to its per-video jobs
 INHERITED_PAYLOAD_KEYS = ("library", "max_height", "sponsorblock_remove")
+# Playlists above this queueable video count pause for explicit confirmation in the UI
+PLAYLIST_CONFIRM_LIMIT = 50
+CONFIRM_DEFER_AT = "9999-12-31T23:59:59Z"
+
+
+class _PlaylistConfirmationRequired(Exception):
+    """Raised when a playlist exceeds PLAYLIST_CONFIRM_LIMIT without user confirmation."""
+
+    def __init__(self, count: int) -> None:
+        super().__init__(f"Playlist has {count} videos and requires confirmation")
+        self.count = count
 
 
 async def run_worker() -> None:
@@ -79,6 +90,15 @@ async def process_next_job() -> bool:
         next_attempt = utc_str(datetime.now(UTC) + timedelta(seconds=delay))
         jobs.defer(job.id, next_attempt)
         logger.info("Job %s is waiting for release. Next check at %s", job.id, next_attempt)
+    except _PlaylistConfirmationRequired as exc:
+        jobs.update_payload(job.id, {"needs_confirmation": True, "playlist_count": exc.count})
+        jobs.defer(job.id, CONFIRM_DEFER_AT)
+        logger.info(
+            "Playlist job %s has %d videos (> %d); waiting for confirmation",
+            job.id,
+            exc.count,
+            PLAYLIST_CONFIRM_LIMIT,
+        )
     except Exception as exc:
         logger.error("Job %s failed: %s", job.id, exc)
         jobs.mark_failed(job.id, str(exc))
@@ -150,23 +170,38 @@ def record_video_failure(job: Job, exc: Exception) -> None:
             )
 
 
-def enqueue_playlist_entries(job: Job, info: dict[str, Any]) -> int:
+def _pending_playlist_entries(info: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return flat playlist entries that are not already downloaded or duplicated."""
+    with connect() as conn:
+        completed = {
+            row["id"] for row in conn.execute("SELECT id FROM videos WHERE status = 'completed'")
+        }
+    entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in info.get("entries") or []:
+        if not isinstance(entry, dict) or entry.get("ie_key") == "YoutubeTab":
+            continue  # nested playlists / channel tabs are not fanned out
+        video_id = str(entry.get("id") or "")
+        if not video_id or video_id in completed or video_id in seen:
+            continue
+        seen.add(video_id)
+        entries.append(entry)
+    return entries
+
+
+def enqueue_playlist_entries(
+    job: Job, info: dict[str, Any], entries: list[dict[str, Any]] | None = None
+) -> int:
     """Enqueue one `download_video` job per (flat) playlist entry; returns the count.
 
     Entries already downloaded (`completed`) or already queued are skipped.
     """
     inherited = {k: job.payload[k] for k in INHERITED_PAYLOAD_KEYS if k in job.payload}
-    with connect() as conn:
-        completed = {
-            row["id"] for row in conn.execute("SELECT id FROM videos WHERE status = 'completed'")
-        }
+    if entries is None:
+        entries = _pending_playlist_entries(info)
     count = 0
-    for entry in info.get("entries") or []:
-        if not isinstance(entry, dict) or entry.get("ie_key") == "YoutubeTab":
-            continue  # nested playlists / channel tabs are not fanned out
+    for entry in entries:
         video_id = str(entry.get("id") or "")
-        if not video_id or video_id in completed:
-            continue
         url = str(entry.get("url") or "")
         thumbnails = entry.get("thumbnails") or [{}]
         payload = {
@@ -242,7 +277,10 @@ async def download_video(job: Job) -> None:
         jobs.update_payload(job.id, updates)
 
     if meta.is_playlist:
-        count = enqueue_playlist_entries(job, meta.raw_info)
+        entries = _pending_playlist_entries(meta.raw_info)
+        if not payload.get("confirmed") and len(entries) > PLAYLIST_CONFIRM_LIMIT:
+            raise _PlaylistConfirmationRequired(len(entries))
+        count = enqueue_playlist_entries(job, meta.raw_info, entries=entries)
         logger.info("Playlist job %s fanned out into %d video job(s)", job.id, count)
         return
 

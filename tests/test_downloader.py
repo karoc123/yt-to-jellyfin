@@ -219,3 +219,53 @@ def test_import_and_validate_cookies(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     assert downloader.import_cookies(COOKIES) == dest
     assert dest.read_text() == COOKIES
     assert downloader.cookies_file_valid() is True
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected_url", "expected_mix"),
+    [
+        (
+            "https://m.youtube.com/watch?v=gIZHLHPZWHQ&list=RDgIZHLHPZWHQ&start_radio=1&pp=oAcB",
+            "https://m.youtube.com/watch?v=gIZHLHPZWHQ&pp=oAcB",
+            True,
+        ),
+        (
+            "https://youtu.be/dQw4w9WgXcQ?list=RDMM",
+            "https://youtu.be/dQw4w9WgXcQ",
+            True,
+        ),
+        (
+            "https://www.youtube.com/playlist?list=RDgIZHLHPZWHQ",
+            "https://www.youtube.com/playlist?list=RDgIZHLHPZWHQ",
+            True,
+        ),
+        (
+            "https://www.youtube.com/playlist?list=PL1234567890",
+            "https://www.youtube.com/playlist?list=PL1234567890",
+            False,
+        ),
+    ],
+)
+def test_sanitize_youtube_radio_url(raw_url: str, expected_url: str, expected_mix: bool) -> None:
+    cleaned, is_mix = downloader.sanitize_youtube_radio_url(raw_url)
+    assert (cleaned, is_mix) == (expected_url, expected_mix)
+
+
+def test_extract_info_forces_single_video_for_radio_mix(ydl: MagicMock) -> None:
+    ydl.extract_info.return_value = {"id": "gIZHLHPZWHQ", "title": "Song"}
+
+    meta = downloader.extract_info(
+        "https://m.youtube.com/watch?v=gIZHLHPZWHQ&list=RDgIZHLHPZWHQ&start_radio=1"
+    )
+
+    assert meta.id == "gIZHLHPZWHQ"
+    assert ydl.cls.call_args[0][0]["noplaylist"] is True
+    ydl.extract_info.assert_called_once_with(
+        "https://m.youtube.com/watch?v=gIZHLHPZWHQ", download=False
+    )
+
+
+def test_extract_info_rejects_pure_radio_mix_playlist(ydl: MagicMock) -> None:
+    with pytest.raises(VideoUnavailableError):
+        downloader.extract_info("https://www.youtube.com/playlist?list=RDgIZHLHPZWHQ")
+    ydl.extract_info.assert_not_called()

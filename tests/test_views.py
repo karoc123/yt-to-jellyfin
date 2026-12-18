@@ -121,6 +121,29 @@ def test_queue_card_shows_title_thumbnail_and_link(client: TestClient) -> None:
     assert "https://www.youtube.com/watch?v=cool1234567" in response.text
 
 
+def test_queue_renders_large_playlist_confirmation_without_polling(client: TestClient) -> None:
+    add_job(
+        "job_wait_confirm",
+        {
+            "title": "Huge Playlist",
+            "url": "https://www.youtube.com/playlist?list=PLhuge",
+            "library": "default",
+            "needs_confirmation": True,
+            "playlist_count": 75,
+        },
+        status="pending",
+        next_attempt_at="9999-12-31T23:59:59Z",
+    )
+
+    response = client.get("/partials/queue")
+
+    assert response.status_code == 200
+    assert "Confirm 75 videos" in response.text
+    assert "/api/jobs/job_wait_confirm/confirm" in response.text
+    assert "/api/jobs/job_wait_confirm/cancel" in response.text
+    assert 'hx-trigger="every 3s"' not in response.text
+
+
 def test_queue_card_without_thumbnail_has_no_media_box(client: TestClient) -> None:
     add_job("job_nothumb", {"title": "Audio Only Track", "url": "https://example.com/audio"})
 

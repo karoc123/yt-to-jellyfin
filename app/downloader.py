@@ -9,6 +9,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 import yt_dlp
 from yt_dlp.utils import DownloadError, ExtractorError, parse_duration
@@ -29,6 +30,42 @@ UNAVAILABLE_INDICATORS = (
     "has not granted access",
 )
 LOGIN_COOKIES = {"LOGIN_INFO", "SID", "SSID", "SAPISID", "HSID"}
+YT_ID_RE = re.compile(
+    r"(?:v=|\/shorts\/|\/embed\/|\/live\/|youtu\.be\/|\/v\/|^)([a-zA-Z0-9_-]{11})(?:[?&/]|$|\s)"
+)
+
+
+def extract_youtube_video_id(url: str) -> str | None:
+    """11-character video ID if the URL looks like a YouTube video."""
+    match = YT_ID_RE.search(url.strip())
+    return match.group(1) if match else None
+
+
+def sanitize_youtube_radio_url(url: str) -> tuple[str, bool]:
+    """Strip YouTube Radio/Mix parameters (`list=RD...`, `start_radio=1`) when a video ID exists.
+
+    Returns `(cleaned_url, is_radio_mix)`. Pure Radio/Mix URLs without a video ID are
+    returned unchanged with `is_radio_mix=True` so callers can reject them.
+    """
+    cleaned = url.strip()
+    parts = urlsplit(cleaned)
+    host = (parts.hostname or "").lower()
+    if host != "youtu.be" and host != "youtube.com" and not host.endswith(".youtube.com"):
+        return cleaned, False
+
+    query = parse_qs(parts.query, keep_blank_values=True)
+    has_rd_list = any(v.upper().startswith("RD") for v in query.get("list", []))
+    start_radio = any(v.lower() in ("1", "true") for v in query.get("start_radio", []))
+    if not (has_rd_list or start_radio):
+        return cleaned, False
+
+    if not extract_youtube_video_id(cleaned):
+        return cleaned, True
+
+    for param in ("list", "start_radio", "index"):
+        query.pop(param, None)
+    new_query = urlencode(query, doseq=True)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment)), True
 
 
 class YtDlpError(Exception):
@@ -202,12 +239,18 @@ def extract_info(url: str, options: DownloadOptions | None = None) -> VideoMetad
     """Extract metadata without downloading.
 
     Playlist entries are extracted flat (`_type: url`), so a playlist URL is enumerated
-    cheaply; a single video is extracted fully.
+    cheaply; a single video is extracted fully. YouTube Radio/Mix URLs are restricted to
+    their single video (or rejected when no video ID is present).
     """
+    url, is_radio_mix = sanitize_youtube_radio_url(url)
+    if is_radio_mix and not extract_youtube_video_id(url):
+        raise VideoUnavailableError("YouTube Radio/Mix playlists cannot be downloaded.")
     params = build_ydl_opts(options or DownloadOptions()) | {
         "extract_flat": "in_playlist",
         "ignoreerrors": False,  # strict, so unavailable videos and cookie problems surface
     }
+    if is_radio_mix:
+        params["noplaylist"] = True
     try:
         with yt_dlp.YoutubeDL(params) as ydl:
             info = ydl.extract_info(url, download=False)

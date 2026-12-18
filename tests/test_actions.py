@@ -215,6 +215,66 @@ def test_remove_open_job_is_refused(client: TestClient, status: str) -> None:
     assert scalar("SELECT status FROM jobs WHERE id = 'job_open'") == status
 
 
+def test_quick_download_strips_radio_mix_to_single_video(client: TestClient) -> None:
+    response = client.post(
+        "/api/downloads",
+        data={
+            "url": "https://m.youtube.com/watch?v=gIZHLHPZWHQ&list=RDgIZHLHPZWHQ&start_radio=1",
+            "target_library": "tech",
+        },
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/?lib=tech&msg=download_queued_single_from_mix"
+    payload = json.loads(scalar("SELECT payload FROM jobs WHERE type = 'download_video'"))
+    assert payload["url"] == "https://m.youtube.com/watch?v=gIZHLHPZWHQ"
+    assert payload["video_id"] == "gIZHLHPZWHQ"
+
+
+def test_quick_download_rejects_pure_radio_mix_playlist(client: TestClient) -> None:
+    response = client.post(
+        "/api/downloads",
+        data={
+            "url": "https://www.youtube.com/playlist?list=RDgIZHLHPZWHQ",
+            "target_library": "tech",
+        },
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/?lib=tech&msg=radio_mix_rejected"
+    assert scalar("SELECT COUNT(*) FROM jobs WHERE type = 'download_video'") == 0
+
+
+def test_confirm_large_playlist_job(client: TestClient) -> None:
+    add_job(
+        "job_confirm",
+        {"url": "https://www.youtube.com/playlist?list=PLbig", "needs_confirmation": True},
+        status="pending",
+        next_attempt_at="9999-12-31T23:59:59Z",
+    )
+
+    response = client.post("/api/jobs/job_confirm/confirm", follow_redirects=False)
+
+    assert response.status_code == 303
+    assert "msg=job_confirmed" in response.headers["location"]
+    payload = json.loads(scalar("SELECT payload FROM jobs WHERE id = 'job_confirm'"))
+    assert payload["confirmed"] is True
+    assert "needs_confirmation" not in payload
+    assert scalar("SELECT next_attempt_at FROM jobs WHERE id = 'job_confirm'") is None
+
+
+def test_confirm_non_waiting_job_returns_409(client: TestClient) -> None:
+    add_job("job_plain", status="pending")
+
+    response = client.post(
+        "/api/jobs/job_plain/confirm", headers={"HX-Request": "true"}, follow_redirects=False
+    )
+
+    assert response.status_code == 409
+
+
 # --- Videos ---------------------------------------------------------------------------
 
 

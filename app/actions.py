@@ -17,14 +17,12 @@ from pydantic import BaseModel
 from app import downloader, importer, jellyfin, jobs, poller, retention, settings
 from app.config import config
 from app.db import get_conn
+from app.downloader import extract_youtube_video_id
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api")
 
-YT_ID_RE = re.compile(
-    r"(?:v=|\/shorts\/|\/embed\/|\/live\/|youtu\.be\/|\/v\/|^)([a-zA-Z0-9_-]{11})(?:[?&/]|$|\s)"
-)
 CHANNEL_ID_RE = re.compile(r"^UC[\w-]+$")
 CHANNEL_URL_ID_RE = re.compile(r"/channel/(UC[\w-]+)")
 
@@ -61,12 +59,6 @@ async def health_check() -> dict[str, str]:
 # --- Downloads and jobs ---------------------------------------------------------------
 
 
-def extract_youtube_video_id(url: str) -> str | None:
-    """11-character video ID if the URL looks like a YouTube video."""
-    match = YT_ID_RE.search(url.strip())
-    return match.group(1) if match else None
-
-
 async def fetch_youtube_oembed(url: str) -> dict[str, str]:
     """Title, channel and thumbnail via oEmbed for the queue view; {} on any error."""
     try:
@@ -91,19 +83,25 @@ async def create_download_job(
 ) -> RedirectResponse:
     """Enqueue a video/playlist download."""
     library = target_library or library or "default"
+    url, is_radio_mix = downloader.sanitize_youtube_radio_url(url)
+    video_id = extract_youtube_video_id(url)
+    if is_radio_mix and not video_id:
+        return redirect_to("/", library, msg="radio_mix_rejected")
+
     payload: dict[str, Any] = {"url": url, "library": library}
     if max_height and max_height.strip().isdigit():
         payload["max_height"] = int(max_height)
     if sponsorblock:
         payload["sponsorblock_remove"] = settings.get_list("sponsorblock_categories")
-    if video_id := extract_youtube_video_id(url):
+    if video_id:
         payload["video_id"] = video_id
         payload["thumbnail"] = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
     if "youtube.com" in url or "youtu.be" in url:
         payload.update(await fetch_youtube_oembed(url))
 
     jobs.enqueue("download_video", payload)
-    return redirect_to("/", library, msg="download_queued")
+    msg = "download_queued_single_from_mix" if is_radio_mix else "download_queued"
+    return redirect_to("/", library, msg=msg)
 
 
 @router.post("/jobs/{job_id}/{action}")
@@ -113,8 +111,13 @@ async def change_job(
     lib: str | None = Form(None),
     hx_request: str | None = Header(None),
 ) -> RedirectResponse:
-    """Retry or remove a failed/cancelled job, or cancel a pending one (otherwise 409 / flash)."""
-    handlers = {"retry": jobs.retry, "cancel": jobs.cancel, "remove": jobs.remove}
+    """Retry or remove a failed/cancelled job, or confirm/cancel a pending one."""
+    handlers = {
+        "retry": jobs.retry,
+        "cancel": jobs.cancel,
+        "remove": jobs.remove,
+        "confirm": jobs.confirm,
+    }
     if action not in handlers:
         raise HTTPException(status_code=404)
     done = handlers[action](job_id)
@@ -129,6 +132,8 @@ async def change_job(
         ("cancel", False): "job_not_cancellable",
         ("remove", True): "job_removed",
         ("remove", False): "job_not_removable",
+        ("confirm", True): "job_confirmed",
+        ("confirm", False): "job_not_confirmable",
     }
     return redirect_to("/", lib, msg=messages[action, bool(done)])
 

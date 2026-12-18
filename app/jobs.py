@@ -171,6 +171,22 @@ def retry(job_id: str) -> bool:
     return bool(retried)
 
 
+def confirm(job_id: str) -> bool:
+    """Confirm a deferred large-playlist job so the worker claims it immediately."""
+    return bool(
+        _update(
+            """
+            UPDATE jobs
+            SET payload = json_patch(payload, '{"confirmed": true, "needs_confirmation": null}'),
+                next_attempt_at = NULL, started_at = NULL, progress = 0, error_message = NULL
+            WHERE id = ? AND status = 'pending'
+              AND json_extract(payload, '$.needs_confirmation') = 1
+            """,
+            job_id,
+        )
+    )
+
+
 def cancel(job_id: str) -> bool:
     """Cancel a pending job; running jobs cannot be interrupted (returns False)."""
     return bool(

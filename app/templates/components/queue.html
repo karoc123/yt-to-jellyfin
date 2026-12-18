@@ -26,7 +26,7 @@
     {% else %}
     <div class="job-title is-url">{{ p.url or p.video_id or job.id }}</div>
     {% endif %}
-    <div class="job-sub">{% if p.channel_name %}{{ p.channel_name }} · {% endif %}{{ lib_labels.get(p.library or 'default', p.library or 'default') }}</div>
+    <div class="job-sub">{% if p.channel_name %}{{ p.channel_name }} · {% endif %}{{ lib_labels.get(p.library or 'default', p.library or 'default') }}{% if job.status == 'pending' and p.needs_confirmation %} · Large playlist ({{ p.playlist_count }} videos){% endif %}</div>
     {% if job.status == 'running' %}
     <div class="meter"><i style="width: {{ job.progress }}%"></i></div>
     {% endif %}
@@ -37,12 +37,17 @@
   <div class="job-side">
     {% if job.status == 'running' %}
     <span class="state run"><i></i>{{ job.progress }}%</span>
+    {% elif job.status == 'pending' and p.needs_confirmation %}
+    <span class="state wait"><i></i>Confirm {{ p.playlist_count }} videos</span>
     {% elif job.status == 'pending' and job.next_attempt_at %}
     <span class="state wait" title="Next check: {{ job.next_attempt_at }}"><i></i>Waiting for release</span>
     {% else %}
     <span class="state {{ state_cls.get(job.status, '') }}"><i></i>{{ job.status|capitalize }}</span>
     {% endif %}
     {% if job.status == 'pending' %}
+    {% if p.needs_confirmation %}
+    {{ job_button(job, 'confirm', 'Queue all', 'btn btn-primary btn-sm') }}
+    {% endif %}
     {{ job_button(job, 'cancel', 'Cancel', 'btn btn-ghost btn-sm') }}
     {% elif job.status in ('failed', 'cancelled') %}
     {{ job_button(job, 'retry', 'Retry', 'btn btn-sm') }}
