@@ -33,7 +33,7 @@ RUN apt-get update && \
 
 # Deno (MIT, official denoland image, multi-arch): JS runtime for yt-dlp's YouTube
 # challenge solver (yt-dlp-ejs). Pinned version.
-COPY --from=denoland/deno:bin-2.9.8 /deno /usr/local/bin/deno
+COPY --from=denoland/deno:bin-2.9.10 /deno /usr/local/bin/deno
 
 # Create non-root user with UID:GID 1000:1000
 RUN groupadd -g 1000 app && \
